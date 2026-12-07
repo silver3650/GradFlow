@@ -1,15 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
 import { 
-  Bell, ShieldCheck, ChevronRight, FileText, 
-  Calendar as CalIcon, Settings, Clock, Loader2, Sparkles, X,
-  GraduationCap, Trash2, RefreshCw, Brain // 🚀 Brain 아이콘 추가
+  ShieldCheck, ChevronRight, FileText, 
+  Calendar as CalIcon, Loader2, Sparkles, X,
+  GraduationCap, Trash2, RefreshCw, Brain
 } from 'lucide-react';
 import { fetchGoogleClassroomAssignments } from '../utils/classroomAPI';
 import { analyzeAssignmentWithAI } from '../utils/geminiAPI';
 
-export default function Dashboard({ courses = [], coursework = [], setCoursework, userProfile = {}, setActiveTab, providerToken }) {
-  
+export default function Dashboard({ courses = [], coursework = [], setCoursework, userProfile = {}, setActiveTab, providerToken, setProviderToken }) {
+  const safeCourses = Array.isArray(courses) ? courses : [];
+  const safeCoursework = Array.isArray(coursework) ? coursework : [];
+  const safeProfile = userProfile && typeof userProfile === 'object' ? userProfile : {};
+
   const [classroomTasks, setClassroomTasks] = useState([]);
   const [isSyncing, setIsSyncing] = useState(false);
   
@@ -33,28 +36,36 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
     setIsSyncing(true);
     try {
       const tasks = await fetchGoogleClassroomAssignments(providerToken);
-      setClassroomTasks(tasks);
+      const safeTasks = Array.isArray(tasks) ? tasks : [];
+      setClassroomTasks(safeTasks);
       
-      const newTasks = tasks.filter(task => !coursework.some(cw => cw.title === task.title));
+      const newTasks = safeTasks.filter(task => task && !safeCoursework.some(cw => cw.title === task.title));
       
       if (newTasks.length > 0) {
         const latestNewTask = newTasks[0]; 
         alert(`🔔 구글 클래스룸에 새로운 과제가 감지되었습니다!\n\n[ ${latestNewTask.title} ]\nAI가 일정을 분석하여 과제함에 추가할 수 있도록 준비합니다.`);
         
         setIsAnalyzing(true);
-        const result = await analyzeAssignmentWithAI(latestNewTask, courses);
-        setIsAnalyzing(false);
-        
-        if (result) {
-          setAiAssignForm({
-            title: result.title || latestNewTask.title,
-            due_date: result.due_date ? new Date(new Date(result.due_date).getTime() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '',
-            category: result.category || 'assignment',
-            description: result.description || '',
-            sub_tasks: result.sub_tasks || [''],
-            course_id: result.course_id || '' 
-          });
-          setAiResultModal(true); 
+        try {
+          const result = await analyzeAssignmentWithAI(latestNewTask, safeCourses);
+          if (result) {
+            const parsedDue = result.due_date ? new Date(result.due_date) : null;
+            const formattedDue = parsedDue && !isNaN(parsedDue.getTime())
+              ? new Date(parsedDue.getTime() - parsedDue.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+              : '';
+
+            setAiAssignForm({
+              title: result.title || latestNewTask.title,
+              due_date: formattedDue,
+              category: result.category || 'assignment',
+              description: result.description || '',
+              sub_tasks: Array.isArray(result.sub_tasks) ? result.sub_tasks : [''],
+              course_id: result.course_id || '' 
+            });
+            setAiResultModal(true); 
+          }
+        } finally {
+          setIsAnalyzing(false);
         }
       } else {
         if (!isAutoSync) {
@@ -63,6 +74,15 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
       }
     } catch (error) {
       console.error("Sync Error:", error);
+      if (error?.message && error.message.includes('401')) {
+        localStorage.removeItem('google_provider_token');
+        if (setProviderToken) setProviderToken(null);
+        if (!isAutoSync) {
+          alert("구글 계정 연동 시간(1시간)이 만료되었습니다.\nMY(설정) 탭에서 구글 계정을 다시 연동해 주세요.");
+          setActiveTab('profile');
+        }
+        return;
+      }
       if (!isAutoSync) alert("동기화 중 오류가 발생했습니다. 권한 설정을 확인해 주세요.");
     } finally {
       setIsSyncing(false);
@@ -80,7 +100,7 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      if (providerToken && coursework) {
+      if (providerToken && safeCoursework) {
         handleClassroomSync(true); 
       }
     }, 1500); 
@@ -89,16 +109,16 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [providerToken]); 
 
-  const latestGoogleTask = classroomTasks.length > 0 ? classroomTasks[0] : null;
-  const isLatestTaskAlreadyAdded = latestGoogleTask && coursework.some(cw => cw.title === latestGoogleTask.title);
-  const hasNewClassroomTask = latestGoogleTask && !isLatestTaskAlreadyAdded;
+  const latestGoogleTask = Array.isArray(classroomTasks) && classroomTasks.length > 0 ? classroomTasks[0] : null;
+  const isLatestTaskAlreadyAdded = latestGoogleTask && safeCoursework.some(cw => cw.title === latestGoogleTask.title);
+  const hasNewClassroomTask = Boolean(latestGoogleTask && !isLatestTaskAlreadyAdded);
 
-  const imminentTask = [...coursework]
-    .filter(a => !a.is_completed && a.course_id && (a.category === 'assignment' || !a.category))
+  const imminentTask = [...safeCoursework]
+    .filter(a => a && !a.is_completed && a.course_id && (a.category === 'assignment' || !a.category))
     .sort((a, b) => new Date(a.due_date) - new Date(b.due_date))[0];
 
   const getCourseName = (courseId) => {
-    const course = courses.find(c => c.id === courseId);
+    const course = safeCourses.find(c => c.id === courseId);
     return course ? course.name : '연결된 과목 없음';
   };
 
@@ -107,6 +127,7 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
     const today = new Date();
     today.setHours(0, 0, 0, 0); 
     const target = new Date(date);
+    if (isNaN(target.getTime())) return '';
     target.setHours(0, 0, 0, 0); 
     
     const diff = Math.round((target - today) / 86400000);
@@ -116,6 +137,7 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
   const formatImminentDate = (dateString) => {
     if (!dateString) return '';
     const d = new Date(dateString);
+    if (isNaN(d.getTime())) return '';
     const week = ['일', '월', '화', '수', '목', '금', '토'];
     return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}(${week[d.getDay()]}) ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   };
@@ -124,25 +146,32 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
     { label: '과제 확인', onClick: () => setActiveTab('coursework'), icon: <FileText className="text-blue-500" /> },
     { label: '일정 확인', onClick: () => setActiveTab('calendar'), icon: <CalIcon className="text-indigo-500" /> },
     { label: '구글 동기화', onClick: () => handleSyncRefresh(), icon: <GraduationCap className={isSyncing ? "text-emerald-500 animate-bounce" : "text-emerald-600"} /> },
-    // 🚀 수정된 부분: 설정 관리 -> 학습 코칭으로 변경 및 연결
     { label: '학습 코칭', onClick: () => setActiveTab('learning_dashboard'), icon: <Brain className="text-purple-500" /> }
   ];
 
   const handleAiSplit = async () => {
     if (!latestGoogleTask || isLatestTaskAlreadyAdded) return;
     setIsAnalyzing(true);
-    const result = await analyzeAssignmentWithAI(latestGoogleTask, courses); 
-    setIsAnalyzing(false);
-    if (result) {
-      setAiAssignForm({
-        title: result.title || latestGoogleTask.title,
-        due_date: result.due_date ? new Date(new Date(result.due_date).getTime() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '',
-        category: result.category || 'assignment',
-        description: result.description || '',
-        sub_tasks: result.sub_tasks || [''],
-        course_id: result.course_id || '' 
-      });
-      setAiResultModal(true);
+    try {
+      const result = await analyzeAssignmentWithAI(latestGoogleTask, safeCourses); 
+      if (result) {
+        const parsedDue = result.due_date ? new Date(result.due_date) : null;
+        const formattedDue = parsedDue && !isNaN(parsedDue.getTime())
+          ? new Date(parsedDue.getTime() - parsedDue.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+          : '';
+
+        setAiAssignForm({
+          title: result.title || latestGoogleTask.title,
+          due_date: formattedDue,
+          category: result.category || 'assignment',
+          description: result.description || '',
+          sub_tasks: Array.isArray(result.sub_tasks) ? result.sub_tasks : [''],
+          course_id: result.course_id || '' 
+        });
+        setAiResultModal(true);
+      }
+    } finally {
+      setIsAnalyzing(false);
     }
   };
 
@@ -150,20 +179,24 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
     e.preventDefault();
     try {
       const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const dueIso = aiAssignForm.due_date ? new Date(aiAssignForm.due_date).toISOString() : new Date().toISOString();
       const payload = {
         title: aiAssignForm.title,
         description: aiAssignForm.description,
-        due_date: new Date(aiAssignForm.due_date).toISOString(),
-        sub_tasks: aiAssignForm.sub_tasks.filter(t => t && t.trim() !== ''),
+        due_date: dueIso,
+        sub_tasks: (aiAssignForm.sub_tasks || []).filter(t => t && t.trim() !== ''),
         category: aiAssignForm.category,
         user_id: user.id,
         course_id: aiAssignForm.course_id || null 
       };
       const res = await supabase.from('assignments').insert([payload]).select();
-      if (!res.error && setCoursework) {
-        setCoursework([...coursework, res.data[0]]);
+      if (!res.error && res.data?.[0] && setCoursework) {
+        setCoursework([...safeCoursework, res.data[0]]);
         setAiResultModal(false);
         setActiveTab('coursework');
+      } else if (res.error) {
+        throw res.error;
       }
     } catch (err) {
       alert("저장 실패: " + err.message);
@@ -176,7 +209,7 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
         <div>
           <h1 className="text-2xl md:text-3xl font-black text-gray-900 mb-1">
-            안녕하세요, {userProfile.nickname || '연구자'}님!
+            안녕하세요, {safeProfile.nickname || '연구자'}님!
           </h1>
           <p className="text-gray-500 font-medium text-xs md:text-sm">오늘 완료해야 할 과제와 연구 일정이 있습니다.</p>
         </div>
@@ -307,7 +340,6 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
             </div>
             
             <div className="space-y-4 overflow-y-auto flex-1 pr-1">
-              
               <div className="space-y-1">
                 <label className="text-xs font-black text-gray-400">과목 연결</label>
                 <select 
@@ -316,13 +348,11 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
                   onChange={e => setAiAssignForm({...aiAssignForm, course_id: e.target.value})}
                 >
                   <option value="">과목 선택 안 함 (미지정)</option>
-                  
-                  {courses
+                  {safeCourses
                     .filter(c => c.status !== 'completed') 
                     .map(c => (
                       <option key={c.id} value={c.id}>{c.name}</option>
                   ))}
-                  
                 </select>
               </div>
 
@@ -351,13 +381,13 @@ export default function Dashboard({ courses = [], coursework = [], setCoursework
               </div>
               <div className="space-y-2">
                 <label className="text-xs font-black text-gray-700 flex items-center gap-2"><Sparkles size={16} className="text-indigo-500" /> AI 세부 일정</label>
-                {aiAssignForm.sub_tasks.map((task, idx) => (
+                {(aiAssignForm.sub_tasks || []).map((task, idx) => (
                   <div key={idx} className="flex gap-2">
                     <input className="flex-1 px-4 py-2.5 bg-gray-50 rounded-xl text-sm font-bold border-none outline-none" value={task} onChange={(e) => { const nt = [...aiAssignForm.sub_tasks]; nt[idx] = e.target.value; setAiAssignForm({...aiAssignForm, sub_tasks: nt}); }} />
                     <button type="button" onClick={() => setAiAssignForm({...aiAssignForm, sub_tasks: aiAssignForm.sub_tasks.filter((_, i) => i !== idx)})} className="text-gray-300"><Trash2 size={18}/></button>
                   </div>
                 ))}
-                <button type="button" onClick={() => setAiAssignForm({...aiAssignForm, sub_tasks: [...aiAssignForm.sub_tasks, '']})} className="w-full py-3 border-2 border-dashed border-gray-100 text-gray-400 rounded-xl text-xs font-black">+ 항목 추가</button>
+                <button type="button" onClick={() => setAiAssignForm({...aiAssignForm, sub_tasks: [...(aiAssignForm.sub_tasks || []), '']})} className="w-full py-3 border-2 border-dashed border-gray-100 text-gray-400 rounded-xl text-xs font-black">+ 항목 추가</button>
               </div>
             </div>
             

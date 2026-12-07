@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from './supabaseClient';
-import { LayoutDashboard, BookOpen, Calendar, User, GraduationCap, Bell, Brain, MessageCircle } from 'lucide-react';
+import { LayoutDashboard, BookOpen, Calendar, User, GraduationCap, Brain, MessageCircle } from 'lucide-react';
 
 import Dashboard from './pages/Dashboard';
 import Coursework from './pages/Coursework';
@@ -26,7 +26,13 @@ export default function App() {
   const [userProfile, setUserProfile] = useState({});
   const [toast, setToast] = useState('');
   
-  const [providerToken, setProviderToken] = useState(localStorage.getItem('google_provider_token') || null);
+  const [providerToken, setProviderToken] = useState(() => {
+    try {
+      return localStorage.getItem('google_provider_token') || null;
+    } catch {
+      return null;
+    }
+  });
   
   const mainContentRef = useRef(null);
 
@@ -39,20 +45,30 @@ export default function App() {
   };
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      if (session?.provider_token) {
-        setProviderToken(session.provider_token);
-        localStorage.setItem('google_provider_token', session.provider_token);
-      }
-      setIsAuthLoading(false);
-    });
+    let isMounted = true;
+
+    supabase.auth.getSession()
+      .then(({ data }) => {
+        if (!isMounted) return;
+        const currentSession = data?.session || null;
+        setSession(currentSession);
+        if (currentSession?.provider_token) {
+          setProviderToken(currentSession.provider_token);
+          localStorage.setItem('google_provider_token', currentSession.provider_token);
+        }
+        setIsAuthLoading(false);
+      })
+      .catch((err) => {
+        console.error("Session load error:", err);
+        if (isMounted) setIsAuthLoading(false);
+      });
     
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      setSession(session);
-      if (session?.provider_token) {
-        setProviderToken(session.provider_token);
-        localStorage.setItem('google_provider_token', session.provider_token);
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, currentSession) => {
+      if (!isMounted) return;
+      setSession(currentSession);
+      if (currentSession?.provider_token) {
+        setProviderToken(currentSession.provider_token);
+        localStorage.setItem('google_provider_token', currentSession.provider_token);
       }
       if (event === 'SIGNED_OUT') {
         setProviderToken(null);
@@ -60,7 +76,11 @@ export default function App() {
         setUserProfile({});
       }
     });
-    return () => subscription.unsubscribe();
+
+    return () => {
+      isMounted = false;
+      subscription?.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -78,9 +98,11 @@ export default function App() {
         supabase.from('assignments').select('*').eq('user_id', session.user.id)
       ]);
       if (pRes.data) setUserProfile(pRes.data);
-      setCourses(cRes.data || []);
-      setCoursework(aRes.data || []);
-    } catch (err) { console.error("Data error:", err.message); }
+      setCourses(Array.isArray(cRes.data) ? cRes.data : []);
+      setCoursework(Array.isArray(aRes.data) ? aRes.data : []);
+    } catch (err) {
+      console.error("Data error:", err.message);
+    }
   };
 
   useEffect(() => {
@@ -88,6 +110,7 @@ export default function App() {
       fetchAllData();
       checkNewCommunications(); 
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
   const checkNewCommunications = async () => {
@@ -136,7 +159,7 @@ export default function App() {
   if (isAuthLoading) return <div className="min-h-screen bg-slate-50 flex items-center justify-center font-black text-[#6366f1] animate-pulse">GradFlow 로딩 중...</div>;
   if (!session) return <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4"><AuthScreen showAlert={showAlert} /></div>;
 
-  const isLearningTab = activeTab.startsWith('learning');
+  const isLearningTab = typeof activeTab === 'string' && activeTab.startsWith('learning');
 
   return (
     <div className="fixed inset-0 bg-slate-50 flex flex-col md:flex-row overflow-hidden font-sans text-left">
@@ -182,7 +205,6 @@ export default function App() {
         </button>
       </header>
 
-      {/* 🚀 데스크탑용 소통 라운지 버튼 (우측 상단 뷰포트 고정 배치로 겹침 완전 방지) */}
       <div className="hidden md:block fixed top-6 right-8 z-[60]">
         <button 
           onClick={() => {
@@ -201,7 +223,17 @@ export default function App() {
 
       <main ref={mainContentRef} className="flex-1 overflow-y-auto p-4 md:p-12 pt-[72px] md:pt-12 pb-20 md:pb-12 scroll-smooth">
         <div className="max-w-5xl mx-auto w-full h-full relative">
-          {activeTab === 'dashboard' && <Dashboard courses={courses} coursework={coursework} setCoursework={setCoursework} userProfile={userProfile} setActiveTab={setActiveTab} providerToken={providerToken} />}
+          {activeTab === 'dashboard' && (
+            <Dashboard 
+              courses={courses} 
+              coursework={coursework} 
+              setCoursework={setCoursework} 
+              userProfile={userProfile} 
+              setActiveTab={setActiveTab} 
+              providerToken={providerToken} 
+              setProviderToken={setProviderToken} 
+            />
+          )}
           {activeTab === 'coursework' && <Coursework courses={courses} setCourses={setCourses} coursework={coursework} setCoursework={setCoursework} showAlert={showAlert} />}
           {activeTab === 'calendar' && <CalendarView courses={courses} coursework={coursework} setCoursework={setCoursework} />}
           {activeTab === 'profile' && <Profile userProfile={userProfile} setUserProfile={setUserProfile} showAlert={showAlert} setActiveTab={setActiveTab} />}
