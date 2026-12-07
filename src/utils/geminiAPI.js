@@ -2,6 +2,16 @@ import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const API_KEY = import.meta.env.VITE_GEMINI_API_KEY;
 
+// 현재 정상 지원되는 모델 우선순위 체인 (404 구버전 1.5 모델 제거)
+const MODELS_TO_TRY = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-3.5-flash-lite",
+  "gemini-2.0-flash"
+];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export const analyzeAssignmentWithAI = async (task, courses = []) => {
   if (!API_KEY) {
     console.error("Gemini API Key가 설정되지 않았습니다.");
@@ -9,12 +19,6 @@ export const analyzeAssignmentWithAI = async (task, courses = []) => {
   }
 
   const genAI = new GoogleGenerativeAI(API_KEY);
-  
-  const modelsToTry = [
-    "gemini-3.5-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro"
-  ];
 
   const courseListStr = courses.length > 0 
     ? courses.map(c => `{id: "${c.id}", name: "${c.name}"}`).join('\n')
@@ -41,7 +45,7 @@ export const analyzeAssignmentWithAI = async (task, courses = []) => {
     - course_id: 과제 제목과 설명을 바탕으로 [사용자 등록 과목 목록] 중 가장 연관성 높은 과목의 id를 찾아 적어주세요. 매칭되는 과목이 없다면 null로 설정하세요.
   `;
 
-  for (const modelName of modelsToTry) {
+  for (const modelName of MODELS_TO_TRY) {
     try {
       console.log(`[클래스룸 분석] ${modelName} 모델로 분석 시도 중...`);
       const model = genAI.getGenerativeModel({ model: modelName });
@@ -56,6 +60,9 @@ export const analyzeAssignmentWithAI = async (task, courses = []) => {
       
     } catch (error) {
       console.warn(`⚠️ [클래스룸 실패] ${modelName} 적용 불가, 다음 모델로 넘어갑니다. (사유: ${error.message})`);
+      if (error.message?.includes('503') || error.message?.includes('429')) {
+        await sleep(800);
+      }
     }
   }
   
@@ -63,33 +70,42 @@ export const analyzeAssignmentWithAI = async (task, courses = []) => {
   return null;
 };
 
-// 🚀 일반 과목 및 성서 원어 공통 AI 호출 함수 (Context 매개변수 추가)
-export const callGeminiAPI = async (prompt, logContext = "일반 과목 뼈대 추출") => {
+// 일반 과목 및 성서 원어 공통 AI 호출 함수 (PDF/이미지 멀티모달 payload 지원 포함)
+export const callGeminiAPI = async (prompt, logContext = "일반 과목 뼈대 추출", mediaPayload = null) => {
   if (!API_KEY) {
     console.error("Gemini API Key가 설정되지 않았습니다.");
     throw new Error("API Key missing");
   }
 
   const genAI = new GoogleGenerativeAI(API_KEY);
-  
-  const modelsToTry = [
-    "gemini-3.5-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro"
-  ];
 
-  for (const modelName of modelsToTry) {
+  // PDF 또는 이미지(base64)가 함께 전달된 경우 멀티모달 파트 배열로 구성
+  const contentParts = mediaPayload?.base64
+    ? [
+        prompt,
+        {
+          inlineData: {
+            data: mediaPayload.base64,
+            mimeType: mediaPayload.mimeType || "application/pdf"
+          }
+        }
+      ]
+    : prompt;
+
+  for (const modelName of MODELS_TO_TRY) {
     try {
-      // 전달받은 logContext에 맞게 동적으로 콘솔 안내 메시지 변경
       console.log(`[${logContext}] ${modelName} 모델로 시도 중...`);
       const model = genAI.getGenerativeModel({ model: modelName });
-      const result = await model.generateContent(prompt);
+      const result = await model.generateContent(contentParts);
       
       console.log(`✅ [${logContext} 성공] ${modelName} 적용됨.`);
       return result.response.text();
       
     } catch (error) {
       console.warn(`⚠️ [${logContext} 실패] ${modelName} 적용 불가 (사유: ${error.message})`);
+      if (error.message?.includes('503') || error.message?.includes('429')) {
+        await sleep(800);
+      }
     }
   }
   

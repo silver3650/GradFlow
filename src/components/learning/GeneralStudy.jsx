@@ -3,19 +3,225 @@ import { supabase } from '../../supabaseClient';
 import { callGeminiAPI } from '../../utils/geminiAPI'; 
 import { getChoseong } from '../../utils/learningData';
 import { 
-  UploadCloud, List, Repeat, PenTool, Brain, CheckSquare, 
-  ArrowLeft, Lightbulb, ChevronRight, CheckCircle, XCircle,
-  FileText, RefreshCw, Trash2, ChevronUp, Search, X 
+  UploadCloud, Repeat, PenTool, Brain, CheckSquare, 
+  ArrowLeft, Lightbulb, ChevronRight, ChevronLeft, CheckCircle, XCircle,
+  FileText, RefreshCw, Trash2, ChevronUp, Search, X, HelpCircle, Play, Edit3, Save, Zap
 } from 'lucide-react';
 
+// 잘린 JSON 꼬리, 줄바꿈, 쉼표 오류까지 복구하는 강화된 AI 응답 파서
 const parseAIResponse = (text) => {
+  if (!text) throw new Error("AI로부터 빈 응답을 받았습니다.");
+  let cleaned = text.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
+
+  const firstBracket = cleaned.indexOf('[');
+  const firstBrace = cleaned.indexOf('{');
+  let startIdx = -1;
+  if (firstBracket !== -1 && firstBrace !== -1) startIdx = Math.min(firstBracket, firstBrace);
+  else if (firstBracket !== -1) startIdx = firstBracket;
+  else if (firstBrace !== -1) startIdx = firstBrace;
+
+  if (startIdx !== -1) cleaned = cleaned.substring(startIdx);
+
+  if (cleaned.startsWith('[') && !cleaned.endsWith(']')) {
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (lastBrace !== -1) {
+      cleaned = cleaned.substring(0, lastBrace + 1) + ']';
+    }
+  } else if (cleaned.startsWith('{') && !cleaned.endsWith('}')) {
+    const lastBracket = cleaned.lastIndexOf(']');
+    const lastBrace = cleaned.lastIndexOf('}');
+    const lastValid = Math.max(lastBracket, lastBrace);
+    if (lastValid !== -1) {
+      cleaned = cleaned.substring(0, lastValid + 1) + '}';
+    }
+  }
+
+  cleaned = cleaned.replace(/,\s*([\]}])/g, '$1');
+
   try {
-    const cleaned = text.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
     return JSON.parse(cleaned);
   } catch (error) {
+    const endChar = cleaned.startsWith('[') ? ']' : '}';
+    let end = cleaned.lastIndexOf(endChar);
+    while (end !== -1) {
+      try {
+        const candidate = cleaned.substring(0, end + 1);
+        return JSON.parse(candidate);
+      } catch (e2) {
+        const prevBrace = cleaned.lastIndexOf('}', end - 1);
+        if (prevBrace === -1) break;
+        cleaned = cleaned.substring(0, prevBrace + 1) + ']';
+        end = cleaned.length - 1;
+      }
+    }
     console.error("AI 응답 JSON 파싱 실패:", text);
-    throw new Error("AI 응답 포맷이 올바르지 않습니다.");
+    throw new Error("AI 응답 데이터 형식이 손상되었습니다.");
   }
+};
+
+// 브라우저 내장 엔진을 이용한 Word(.docx) 본문 텍스트 추출기
+const extractTextFromDocx = async (arrayBuffer) => {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(arrayBuffer);
+
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) throw new Error("올바른 .docx 파일 형식이 아닙니다.");
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  let cdOffset = view.getUint32(eocdOffset + 16, true);
+  const decoder = new TextDecoder('utf-8');
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
+    const method = view.getUint16(cdOffset + 10, true);
+    const compSize = view.getUint32(cdOffset + 20, true);
+    const nameLen = view.getUint16(cdOffset + 28, true);
+    const extraLen = view.getUint16(cdOffset + 30, true);
+    const commentLen = view.getUint16(cdOffset + 32, true);
+    const localHeaderOffset = view.getUint32(cdOffset + 42, true);
+
+    const fileName = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    if (fileName === 'word/document.xml') {
+      const lNameLen = view.getUint16(localHeaderOffset + 26, true);
+      const lExtraLen = view.getUint16(localHeaderOffset + 28, true);
+      const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+      const compData = bytes.subarray(dataStart, dataStart + compSize);
+
+      let xmlText = '';
+      if (method === 0) {
+        xmlText = decoder.decode(compData);
+      } else if (method === 8) {
+        const ds = new DecompressionStream('deflate-raw');
+        const stream = new Blob([compData]).stream().pipeThrough(ds);
+        xmlText = await new Response(stream).text();
+      } else {
+        throw new Error("지원하지 않는 압축 방식의 DOCX 파일입니다.");
+      }
+
+      const xmlDoc = new DOMParser().parseFromString(xmlText, 'text/xml');
+      const paragraphs = Array.from(xmlDoc.getElementsByTagName('w:p'));
+      return paragraphs
+        .map(p => Array.from(p.getElementsByTagName('w:t')).map(t => t.textContent).join(''))
+        .filter(line => line.trim() !== '')
+        .join('\n');
+    }
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+  }
+  throw new Error("워드 문서에서 본문(word/document.xml)을 찾을 수 없습니다.");
+};
+
+// 긴 텍스트를 15줄 단위로 안전하게 분할하여 토큰 초과 방지
+const splitTextIntoChunks = (text, maxLinesPerChunk = 15) => {
+  if (!text) return [''];
+  const lines = text.split(/\r?\n/).filter(l => l.trim() !== '');
+  if (lines.length <= maxLinesPerChunk) return [text];
+
+  const chunks = [];
+  for (let i = 0; i < lines.length; i += maxLinesPerChunk) {
+    chunks.push(lines.slice(i, i + maxLinesPerChunk).join('\n'));
+  }
+  return chunks;
+};
+
+// 한글 초성 및 영문 첫글자 힌트 생성기
+const getSmartChoseong = (text) => {
+  if (!text) return '';
+  const hasHangul = /[가-힣]/.test(text);
+  if (hasHangul) {
+    return getChoseong(text);
+  }
+  return text
+    .split(/\s+/)
+    .map(word => (word.length <= 1 ? word : word[0] + '_'.repeat(Math.min(word.length - 1, 5))))
+    .join(' ');
+};
+
+// 괄호 빈칸 토큰 파싱
+const parseBlankTokens = (questionText) => {
+  if (!questionText) return [];
+  const tokens = [];
+  const doubleBraceRegex = /\(\s*\{\{(.*?)\}\}\s*\)|\{\{(.*?)\}\}/g;
+  let lastIndex = 0;
+  let match;
+  let blankIdx = 0;
+
+  while ((match = doubleBraceRegex.exec(questionText)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push({ type: 'text', text: questionText.slice(lastIndex, match.index) });
+    }
+    const ans = (match[1] !== undefined ? match[1] : match[2]).trim();
+    tokens.push({ type: 'blank', index: blankIdx++, answer: ans });
+    lastIndex = doubleBraceRegex.lastIndex;
+  }
+
+  if (tokens.length > 0) {
+    if (lastIndex < questionText.length) {
+      tokens.push({ type: 'text', text: questionText.slice(lastIndex) });
+    }
+    return tokens;
+  }
+
+  const parenRegex = /\(([^()]+)\)/g;
+  lastIndex = 0;
+  while ((match = parenRegex.exec(questionText)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push({ type: 'text', text: questionText.slice(lastIndex, match.index) });
+    }
+    tokens.push({ type: 'blank', index: blankIdx++, answer: match[1].trim() });
+    lastIndex = parenRegex.lastIndex;
+  }
+  if (lastIndex < questionText.length) {
+    tokens.push({ type: 'text', text: questionText.slice(lastIndex) });
+  }
+  return tokens;
+};
+
+// AI 없이 "(정답)" 형식의 텍스트를 즉시 괄호 빈칸 DB 객체로 변환
+const parseRawParenthesesDirectly = (rawText, subjectName, userId) => {
+  if (!rawText) return [];
+  const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const ts = Date.now();
+  const results = [];
+
+  lines.forEach((line, idx) => {
+    // (정답) 또는 ({{정답}}) 포함 여부 확인
+    const hasParen = /\([^()]+\)/.test(line) || /\{\{.*?\}\}/.test(line);
+    if (!hasParen) return;
+
+    // 이미 {{}}로 감싸져 있지 않은 일반 (정답)을 ({{정답}})으로 변환
+    const formattedQuestion = line.replace(/\(\s*(?!\{\{)([^()]+?)(?<!\}\})\s*\)/g, (_, inner) => `({{${inner.trim()}}})`);
+    const blankTokens = parseBlankTokens(formattedQuestion).filter(t => t.type === 'blank');
+    if (blankTokens.length === 0) return;
+
+    const answerList = blankTokens.map(t => t.answer);
+    results.push({
+      id: `b_${ts}_direct_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      user_id: userId,
+      subject: subjectName,
+      type: 'blank',
+      question: formattedQuestion,
+      options: answerList,
+      answer: answerList.join(', '),
+      explanation: ''
+    });
+  });
+
+  return results;
+};
+
+// 목록 미리보기용 마스킹
+const formatBlankPreview = (questionText) => {
+  if (!questionText) return '';
+  return questionText
+    .replace(/\(\s*\{\{.*?\}\}\s*\)/g, '(      )')
+    .replace(/\{\{.*?\}\}/g, '(      )');
 };
 
 const highlightText = (text, keywords) => {
@@ -80,8 +286,8 @@ const sortKeywordsByText = (keywords, text) => {
 export default function GeneralStudy({ onBack, onNavigate }) {
   const [generalTab, setGeneralTab] = useState('study'); 
   const [toastMsg, setToastMsg] = useState('');
-  
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analyzeProgress, setAnalyzeProgress] = useState('');
 
   const [generalData, setGeneralData] = useState([]); 
   const [quizData, setQuizData] = useState([]); 
@@ -95,26 +301,22 @@ export default function GeneralStudy({ onBack, onNavigate }) {
 
     const handleScroll = () => {
       const currentScrollY = document.documentElement.scrollTop || document.body.scrollTop || document.querySelector('main')?.scrollTop || 0;
-      if (currentScrollY > 300) {
-        setShowTopBtn(true);
-      } else {
-        setShowTopBtn(false);
-      }
+      setShowTopBtn(currentScrollY > 300);
     };
 
     const mainContainer = document.querySelector('main');
-    if(mainContainer) mainContainer.addEventListener('scroll', handleScroll);
+    if (mainContainer) mainContainer.addEventListener('scroll', handleScroll);
     window.addEventListener('scroll', handleScroll);
 
     return () => {
-      if(mainContainer) mainContainer.removeEventListener('scroll', handleScroll);
+      if (mainContainer) mainContainer.removeEventListener('scroll', handleScroll);
       window.removeEventListener('scroll', handleScroll);
     };
   }, []);
 
   const scrollToTop = () => {
     const mainContainer = document.querySelector('main');
-    if(mainContainer) mainContainer.scrollTo({ top: 0, behavior: 'smooth' });
+    if (mainContainer) mainContainer.scrollTo({ top: 0, behavior: 'smooth' });
     else window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -152,36 +354,48 @@ export default function GeneralStudy({ onBack, onNavigate }) {
 
   const showToast = (msg) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(''), 3500);
+    setTimeout(() => setToastMsg(''), 4000);
   };
 
-  const handleGeneralUpload = async (payload) => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) {
-      showToast('로그인이 필요합니다.');
-      return;
-    }
+  const buildPromptForType = (qType, sourceText) => {
+    if (qType === 'blank') {
+      return `
+다음 입력된 자료를 분석하여 시험 대비용 '괄호 안에 빈칸 채우기' 문제를 생성해줘.
+[최고 수준 경고 - JSON 문법 절대 엄수]
+응답은 반드시 마크다운(\`\`\`)을 제외한 순수 JSON 배열([ {...}, {...} ]) 포맷만 반환해.
 
-    setIsAnalyzing(true);
-    setGeneralTab('study'); 
+[입력 자료]
+${sourceText}
 
-    const isQuizMode = payload.questionType === 'quiz';
+[요구사항]
+1. 자료에 이미 괄호 '(   )'나 '(정답)' 형태의 빈칸 시험문제가 있다면 **단 한 문항도 빠뜨리지 말고 모두 추출**하고, 빈칸에 들어갈 정확한 정답을 채워 넣을 것.
+2. 일반 강의록이나 요약문이라면 시험에 출제될 핵심 개념·용어·인명·연도·핵심어를 선정하여 문장 내 괄호 빈칸 문제로 변환할 것.
+3. 'question' 문자열 안에서 빈칸이 들어갈 괄호는 반드시 \`({{정답}})\` 형식으로 감싸서 표기할 것. (예: "칼빈은 제네바에서 ({{기독교 강요}})를 저술하였으며, 교회의 4대 직분으로 목사, 교사, ({{장로}}), 집사를 제시하였다.")
+4. 한 문항당 1~4개의 핵심 괄호 빈칸을 배치할 것.
+5. 'answers' 배열에는 해당 문항의 정답들을 순서대로 담고, 'explanation'에는 핵심 해설을 간략히 기재할 것.
 
-    try {
-      // 🚀 질문 유형(questionType)에 따른 프롬프트 완벽 분기
-      const prompt = isQuizMode 
-        ? `
+[출력 JSON 포맷 예시 - 반드시 배열([]) 객체로 반환할 것]
+[
+  {
+    "question": "1. 구약성서(타낙)는 율법서(토라), ({{예언서}})(느비임), ({{성문서}})(케투빔)의 세 부분으로 구성된다.",
+    "answers": ["예언서", "성문서"],
+    "explanation": "히브리 성경의 3부 구분인 토라, 느비임, 케투빔에 관한 핵심 개념입니다."
+  }
+]
+`;
+    } else if (qType === 'quiz') {
+      return `
 다음 입력된 자료를 분석하여 객관식 및 단답형 퀴즈 데이터를 생성해줘.
 [최고 수준 경고 - JSON 문법 절대 엄수]
 응답은 반드시 마크다운(\`\`\`)을 제외한 순수 JSON 배열([ {...}, {...} ]) 포맷만 반환해.
 
 [입력 자료]
-${payload.type === 'text' ? `주제: ${payload.question}\n내용: ${payload.answer}` : `문서 내용: ${payload.fileContent}`}
+${sourceText}
 
 [요구사항]
-1. 자료의 핵심 내용을 바탕으로 '객관식(multiple)' 3문제와 '단답형(short)' 2문제를 골고루 생성할 것. (총 3~5문제)
+1. 자료에 기존 객관식/단답형 문제가 있다면 모두 추출하고, 일반 본문이라면 핵심 내용을 바탕으로 '객관식(multiple)'과 '단답형(short)' 문제를 골고루 생성할 것.
 2. 'multiple' 타입은 "options" 배열(4개)과 정확히 일치하는 "answer" 문자열을 가져야 함.
-3. 'short' 타입은 "answer"에 1~3단어 이내의 핵심 명사를 기재할 것 ("options"는 생략 또는 빈 배열).
+3. 'short' 타입은 "answer"에 1~3단어 이내의 핵심 명사를 기재할 것 ("options"는 빈 배열).
 4. 각 문제에 대한 상세한 해설을 "explanation"에 기재할 것.
 
 [출력 JSON 포맷 예시 - 반드시 배열([]) 객체로 반환할 것]
@@ -191,23 +405,18 @@ ${payload.type === 'text' ? `주제: ${payload.question}\n내용: ${payload.answ
     "question": "다음 중 ~에 대한 설명으로 올바른 것은?",
     "options": ["보기1", "보기2", "보기3", "보기4"],
     "answer": "보기2",
-    "explanation": "이러이러해서 보기2가 정답입니다."
-  },
-  {
-    "type": "short",
-    "question": "~을 의미하는 핵심 용어는 무엇인가?",
-    "answer": "정답단어",
-    "explanation": "이 용어는 ~을 뜻합니다."
+    "explanation": "보기2가 정답인 이유입니다."
   }
 ]
-`
-        : `
+`;
+    } else {
+      return `
 다음 입력된 자료를 분석하여 서술형 학습 데이터를 생성해줘.
 [최고 수준 경고 - JSON 문법 절대 엄수]
 응답은 반드시 마크다운(\`\`\`)을 제외한 순수 JSON 배열([ {...}, {...} ]) 포맷만 반환해.
 
 [입력 자료]
-${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payload.answer}` : `문서 내용: ${payload.fileContent}`}
+${sourceText}
 
 [요구사항]
 1. 여러 문제가 있다면 분리하여 각각 객체로 만들고, 문제 문장을 명확히 작성할 것.
@@ -230,58 +439,174 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
   }
 ]
 `;
+    }
+  };
 
-      const responseText = await callGeminiAPI(prompt); 
-      let parsedAI = parseAIResponse(responseText);
+  // AI 없이 괄호 문항을 즉시 DB에 직접 저장하는 핸들러
+  const handleDirectBlankSave = async (payload) => {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) {
+      showToast('로그인이 필요합니다.');
+      return;
+    }
 
-      if (!Array.isArray(parsedAI)) {
-        if (parsedAI.questions && Array.isArray(parsedAI.questions)) parsedAI = parsedAI.questions;
-        else parsedAI = [parsedAI];
+    const subjectName = payload.subject || '일반과목 / 분류없음';
+    const combinedText = [payload.question, payload.answer].filter(v => v && v.trim()).join('\n');
+    const directItems = parseRawParenthesesDirectly(combinedText, subjectName, user.id);
+
+    if (directItems.length === 0) {
+      showToast('괄호 (정답) 형식이 포함된 문장이 없습니다. 예: 칼빈의 (기독교 강요)');
+      return;
+    }
+
+    try {
+      const { error } = await supabase.from('general_quizzes').insert(directItems);
+      if (error) throw new Error(error.message);
+
+      setQuizData(prev => [...directItems, ...prev]);
+      setGeneralTab('study');
+      showToast(`즉시 저장 완료! 총 ${directItems.length}개의 괄호 빈칸 문제가 등록되었습니다.`);
+    } catch (err) {
+      console.error("직접 저장 에러:", err);
+      showToast(`저장 실패: ${err.message}`);
+    }
+  };
+
+  const handleGeneralUpload = async (payload) => {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) {
+      showToast('로그인이 필요합니다.');
+      return;
+    }
+
+    setIsAnalyzing(true);
+    setAnalyzeProgress('');
+    setGeneralTab('study'); 
+
+    const qType = payload.questionType || 'essay';
+    const subjectName = payload.subject || '일반과목 / 분류없음';
+
+    const combinedText = payload.type === 'text'
+      ? [payload.question, payload.answer].filter(v => v && v.trim()).join('\n')
+      : (payload.fileContent || '');
+
+    try {
+      const chunks = payload.base64 ? ['__PDF_OR_IMAGE__'] : splitTextIntoChunks(combinedText, 15);
+      let totalSavedCount = 0;
+
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        if (chunks.length > 1) {
+          setAnalyzeProgress(`대량 문항 분할 처리 중 (${cIdx + 1} / ${chunks.length} 묶음)...`);
+        }
+
+        const sourceText = payload.base64
+          ? '첨부된 PDF/이미지 문서의 전체 내용을 빠짐없이 정밀하게 읽고 분석해주세요.'
+          : chunks[cIdx];
+
+        const prompt = buildPromptForType(qType, sourceText);
+        const apiPayload = payload.base64 ? { base64: payload.base64, mimeType: payload.mimeType } : null;
+        const responseText = await callGeminiAPI(prompt, "일반 과목 자료 분석", apiPayload);
+        let parsedAI = parseAIResponse(responseText);
+
+        if (!Array.isArray(parsedAI)) {
+          if (parsedAI.questions && Array.isArray(parsedAI.questions)) parsedAI = parsedAI.questions;
+          else parsedAI = [parsedAI];
+        }
+
+        const batchTs = Date.now();
+
+        if (qType === 'blank') {
+          const newBlanks = parsedAI
+            .filter(item => item && item.question)
+            .map((item, idx) => {
+              const parsedTokens = parseBlankTokens(item.question).filter(t => t.type === 'blank');
+              const answerList = Array.isArray(item.answers) && item.answers.length > 0
+                ? item.answers
+                : parsedTokens.map(t => t.answer);
+              return {
+                id: `b_${batchTs}_${cIdx}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+                user_id: user.id,
+                subject: subjectName,
+                type: 'blank',
+                question: item.question,
+                options: answerList,
+                answer: answerList.join(', '),
+                explanation: item.explanation || ''
+              };
+            });
+
+          if (newBlanks.length > 0) {
+            const { error } = await supabase.from('general_quizzes').insert(newBlanks);
+            if (error) throw new Error(`DB 저장 오류: ${error.message}`);
+            setQuizData(prev => [...newBlanks, ...prev]);
+            totalSavedCount += newBlanks.length;
+          }
+        } else if (qType === 'quiz') {
+          const newQuizzes = parsedAI
+            .filter(item => item && item.question)
+            .map((item, idx) => ({
+              id: `q_${batchTs}_${cIdx}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              user_id: user.id,
+              subject: subjectName,
+              type: item.type || 'multiple',
+              question: item.question,
+              options: item.options || [],
+              answer: item.answer || '',
+              explanation: item.explanation || '해설이 제공되지 않았습니다.'
+            }));
+
+          if (newQuizzes.length > 0) {
+            const { error } = await supabase.from('general_quizzes').insert(newQuizzes);
+            if (error) throw new Error(`DB 저장 오류: ${error.message}`);
+            setQuizData(prev => [...newQuizzes, ...prev]);
+            totalSavedCount += newQuizzes.length;
+          }
+        } else {
+          const newItems = parsedAI
+            .filter(item => item && item.question)
+            .map((item, idx) => ({
+              id: `t_${batchTs}_${cIdx}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              user_id: user.id,
+              subject: subjectName,
+              question: item.question,
+              original_answer: item.original_answer || '',
+              parsed_structure: item.parsedStructure || {},
+              blanks: item.blanks || {}
+            }));
+
+          if (newItems.length > 0) {
+            const { error } = await supabase.from('general_essays').insert(newItems);
+            if (error) throw new Error(`DB 저장 오류: ${error.message}`);
+            const formattedItems = newItems.map(item => ({ ...item, parsedStructure: item.parsed_structure }));
+            setGeneralData(prev => [...formattedItems, ...prev]);
+            totalSavedCount += newItems.length;
+          }
+        }
       }
 
-      const subjectName = payload.subject || '일반과목 / 분류없음';
-
-      // 🚀 모드에 따라 DB 테이블 분기 처리
-      if (isQuizMode) {
-        const newQuizzes = parsedAI.map((item, idx) => ({
-          id: `q_${Date.now()}_${idx}`,
-          user_id: user.id,
-          subject: subjectName,
-          type: item.type || 'multiple',
-          question: item.question,
-          options: item.options || [],
-          answer: item.answer,
-          explanation: item.explanation || '해설이 제공되지 않았습니다.'
-        }));
-
-        const { error } = await supabase.from('general_quizzes').insert(newQuizzes);
-        if (error) throw error;
-        
-        setQuizData(prev => [...newQuizzes, ...prev]);
-        showToast(`AI 퀴즈 생성 완료! ${newQuizzes.length}개의 객관식/단답형 문제가 추가되었습니다.`);
+      if (totalSavedCount > 0) {
+        showToast(`저장 완료! 총 ${totalSavedCount}개의 문항이 추가되었습니다.`);
       } else {
-        const newItems = parsedAI.map((item, idx) => ({
-          id: `t_${Date.now()}_${idx}`,
-          user_id: user.id,
-          subject: subjectName,
-          question: item.question,
-          original_answer: item.original_answer,
-          parsed_structure: item.parsedStructure,
-          blanks: item.blanks
-        }));
-
-        const { error } = await supabase.from('general_essays').insert(newItems);
-        if (error) throw error;
-
-        const formattedItems = newItems.map(item => ({ ...item, parsedStructure: item.parsed_structure }));
-        setGeneralData(prev => [...formattedItems, ...prev]);
-        showToast(`AI 서술형 분석 완료! ${newItems.length}개의 논술/구조화 문제가 추가되었습니다.`);
+        showToast('추출된 문항이 없습니다. 입력 내용을 확인해 주세요.');
       }
     } catch (error) {
       console.error("AI 연동/저장 에러:", error);
-      showToast(`분석 중 오류가 발생했습니다. AI 서버 상태를 확인해 주세요.`);
+      // AI 서버 혼잡(503) 등으로 실패했을 때, 괄호 (정답) 문장이 포함되어 있으면 자동 로컬 저장으로 구제
+      if (qType === 'blank' && !payload.base64 && combinedText) {
+        const fallbackItems = parseRawParenthesesDirectly(combinedText, subjectName, user.id);
+        if (fallbackItems.length > 0) {
+          const { error: dbErr } = await supabase.from('general_quizzes').insert(fallbackItems);
+          if (!dbErr) {
+            setQuizData(prev => [...fallbackItems, ...prev]);
+            showToast(`AI 서버 혼잡으로 괄호 문항 ${fallbackItems.length}개를 즉시 자동 저장했습니다!`);
+            return;
+          }
+        }
+      }
+      showToast(`저장 실패: ${error.message || 'AI 서버가 일시적으로 혼잡합니다. 잠시 후 다시 시도해 주세요.'}`);
     } finally {
       setIsAnalyzing(false);
+      setAnalyzeProgress('');
     }
   };
 
@@ -303,6 +628,25 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
     }
   };
 
+  const handleUpdateQuiz = async (updatedQuiz) => {
+    const { error } = await supabase
+      .from('general_quizzes')
+      .update({
+        question: updatedQuiz.question,
+        options: updatedQuiz.options,
+        answer: updatedQuiz.answer,
+        explanation: updatedQuiz.explanation
+      })
+      .eq('id', updatedQuiz.id);
+
+    if (!error) {
+      setQuizData(prev => prev.map(item => item.id === updatedQuiz.id ? updatedQuiz : item));
+      showToast('문제가 성공적으로 수정되었습니다.');
+    } else {
+      showToast('수정 저장 중 오류가 발생했습니다.');
+    }
+  };
+
   const handleDeleteData = async (id, mode) => {
     if (!window.confirm("정말 이 문제를 삭제하시겠습니까?")) return;
 
@@ -316,7 +660,7 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
       const { error } = await supabase.from('general_quizzes').delete().eq('id', id);
       if (!error) {
         setQuizData(prev => prev.filter(item => item.id !== id));
-        showToast('퀴즈가 삭제되었습니다.');
+        showToast('문제가 삭제되었습니다.');
       }
     }
   };
@@ -342,7 +686,7 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
 
   const handleGeneralFail = async (item) => {
     const { data: { user } } = await supabase.auth.getUser();
-    if (generalReviewList.some(r => r.id === item.id)) return;
+    if (!user || generalReviewList.some(r => r.id === item.id)) return;
 
     const reviewRecord = {
       id: `rev_${Date.now()}`,
@@ -352,6 +696,7 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
 
     await supabase.from('general_reviews').insert(reviewRecord);
     setGeneralReviewList(prev => [{ reviewId: reviewRecord.id, ...item }, ...prev]); 
+    showToast('오답 노트에 추가되었습니다.');
   };
 
   const handleGeneralSuccess = async (id) => {
@@ -382,9 +727,9 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
       </div>
 
       {toastMsg && (
-        <div className="fixed top-8 left-1/2 transform -translate-x-1/2 z-[999] bg-slate-900 text-white px-4 py-2 rounded-full shadow-xl font-bold flex items-center gap-2 animate-in slide-in-from-top-4 fade-in text-xs whitespace-nowrap">
-          <CheckCircle size={14} className="text-emerald-400" />
-          {toastMsg}
+        <div className="fixed top-8 left-1/2 transform -translate-x-1/2 z-[999] bg-slate-900 text-white px-4 py-2 rounded-full shadow-xl font-bold flex items-center gap-2 animate-in slide-in-from-top-4 fade-in text-xs max-w-[90vw] text-center">
+          <CheckCircle size={14} className="text-emerald-400 shrink-0" />
+          <span className="truncate">{toastMsg}</span>
         </div>
       )}
 
@@ -398,15 +743,23 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
          </button>
       </div>
 
-      {generalTab === 'upload' && <GeneralUploadTab onUpload={handleGeneralUpload} registeredCourses={registeredCourses} />}
+      {generalTab === 'upload' && (
+        <GeneralUploadTab 
+          onUpload={handleGeneralUpload} 
+          onDirectBlankSave={handleDirectBlankSave}
+          registeredCourses={registeredCourses} 
+        />
+      )}
       
       {generalTab === 'study' && (
         isAnalyzing ? (
           <div className="bg-white p-8 md:p-16 rounded-3xl shadow-sm border border-slate-200 flex flex-col items-center justify-center animate-in fade-in duration-300 mt-2">
             <RefreshCw className="animate-spin text-emerald-500 mb-4" size={40} />
-            <h3 className="text-sm md:text-base font-extrabold text-slate-800 mb-2">AI가 학습 데이터를 분석하고 있습니다</h3>
+            <h3 className="text-sm md:text-base font-extrabold text-slate-800 mb-2">
+              {analyzeProgress || 'AI가 문서와 학습 데이터를 분석하고 있습니다'}
+            </h3>
             <p className="text-xs md:text-sm text-slate-500 mb-6 text-center leading-relaxed">
-              요청하신 형식에 맞추어 문제와 답안을<br className="hidden md:block"/>자동으로 분류 및 구조화 진행 중입니다.
+              Word·PDF 본문 추출 및 요청하신 시험 양식에 맞추어<br className="hidden md:block"/>자동으로 분류 및 저장을 진행 중입니다.
             </p>
             <div className="w-40 h-1.5 bg-slate-100 rounded-full overflow-hidden">
               <div className="h-full bg-emerald-400 w-1/2 rounded-full animate-[ping_1.5s_cubic-bezier(0,0,0.2,1)_infinite] origin-left"></div>
@@ -418,6 +771,7 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
             quizList={quizData}
             registeredCourses={registeredCourses} 
             onUpdateData={handleUpdateData}
+            onUpdateQuiz={handleUpdateQuiz}
             onDeleteData={handleDeleteData}
             onBulkDelete={handleBulkDeleteData} 
             onFail={handleGeneralFail}
@@ -442,21 +796,22 @@ ${payload.type === 'text' ? `문제: ${payload.question}\n모범답안: ${payloa
     </div>
   );
 }
-// 🚀 업로드 탭: 서술형 vs 객관식 선택 UI 추가
-function GeneralUploadTab({ onUpload, registeredCourses }) {
+
+// 업로드 탭: 서술형 vs 객관식 vs 괄호 빈칸 채우기 + Word(.docx) / PDF(.pdf) + AI 없이 즉시 저장
+function GeneralUploadTab({ onUpload, onDirectBlankSave, registeredCourses }) {
   const [isDragging, setIsDragging] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
+  const [parsingStatusText, setParsingStatusText] = useState('문서를 읽는 중...');
   
-  // 🚀 공통: 학습 목표(문제 유형) 선택 State 추가
-  const [questionType, setQuestionType] = useState('essay');
+  const [questionType, setQuestionType] = useState('blank');
 
   const [selectedCourse, setSelectedCourse] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState('강의/과제');
+  const [selectedCategory, setSelectedCategory] = useState('시험');
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState('');
 
   const [fileCourse, setFileCourse] = useState('');
-  const [fileCategory, setFileCategory] = useState('강의/과제');
+  const [fileCategory, setFileCategory] = useState('시험');
 
   useEffect(() => {
     if (registeredCourses && registeredCourses.length > 0) {
@@ -465,60 +820,133 @@ function GeneralUploadTab({ onUpload, registeredCourses }) {
     }
   }, [registeredCourses]);
 
+  const hasTextInput = Boolean((question && question.trim()) || (answer && answer.trim()));
+
   const handleTextSubmit = () => {
-    if(!selectedCourse || !question) return;
+    if (!selectedCourse || !hasTextInput) return;
     setIsParsing(true);
     setTimeout(() => { 
       setIsParsing(false); 
       onUpload({ type: 'text', subject: `${selectedCourse} / ${selectedCategory}`, question, answer, questionType }); 
+      setQuestion('');
+      setAnswer('');
     }, 100);
   };
 
-  const processFile = (file) => {
-    if(!fileCourse) return alert("과목을 선택해주세요.");
+  const handleDirectClick = () => {
+    if (!selectedCourse || !hasTextInput || !onDirectBlankSave) return;
+    onDirectBlankSave({ subject: `${selectedCourse} / ${selectedCategory}`, question, answer });
+    setQuestion('');
+    setAnswer('');
+  };
+
+  const processFile = async (file) => {
+    if (!fileCourse) return alert("과목을 선택해주세요.");
+    const fileName = file.name.toLowerCase();
+
+    if (fileName.endsWith('.doc') && !fileName.endsWith('.docx')) {
+      alert("구형 .doc 형식은 지원되지 않습니다.\nWord에서 '.docx' 또는 '.pdf'로 저장한 후 업로드해 주세요.");
+      return;
+    }
+
     setIsParsing(true);
-    const reader = new FileReader();
-    reader.onload = (event) => {
+    const subjectFull = `${fileCourse} / ${fileCategory}`;
+
+    try {
+      if (fileName.endsWith('.docx') || file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+        setParsingStatusText('Word(.docx) 문서 본문을 추출 중...');
+        const arrayBuffer = await file.arrayBuffer();
+        const extractedText = await extractTextFromDocx(arrayBuffer);
+        if (!extractedText || extractedText.trim().length === 0) {
+          throw new Error("Word 문서에서 추출된 텍스트가 없습니다.");
+        }
+        setIsParsing(false);
+        onUpload({ type: 'file', subject: subjectFull, fileContent: extractedText, questionType });
+        return;
+      }
+
+      if (fileName.endsWith('.pdf') || file.type === 'application/pdf' || file.type.startsWith('image/')) {
+        setParsingStatusText('PDF 문서를 AI 분석용으로 변환 중...');
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          setIsParsing(false);
+          const dataUrl = event.target.result;
+          const base64Data = dataUrl.includes(',') ? dataUrl.split(',')[1] : null;
+          onUpload({
+            type: 'file',
+            subject: subjectFull,
+            fileContent: '',
+            base64: base64Data,
+            mimeType: file.type || 'application/pdf',
+            questionType
+          });
+        };
+        reader.onerror = () => {
+          setIsParsing(false);
+          alert('PDF 파일을 읽는 중 오류가 발생했습니다.');
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+
+      setParsingStatusText('텍스트 파일을 읽는 중...');
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        setIsParsing(false);
+        onUpload({ type: 'file', subject: subjectFull, fileContent: event.target.result, questionType });
+      };
+      reader.onerror = () => {
+        setIsParsing(false);
+        alert('파일을 읽는 중 오류가 발생했습니다.');
+      };
+      reader.readAsText(file);
+    } catch (err) {
       setIsParsing(false);
-      onUpload({ type: 'file', subject: `${fileCourse} / ${fileCategory}`, fileContent: event.target.result, questionType });
-    };
-    reader.onerror = () => {
-      setIsParsing(false);
-      alert('파일을 읽는 중 오류가 발생했습니다.');
-    };
-    reader.readAsText(file);
+      alert(err.message || '파일 처리 중 오류가 발생했습니다.');
+    }
   };
 
   const handleFileDrop = (e) => {
-    e.preventDefault(); setIsDragging(false);
+    e.preventDefault(); 
+    setIsDragging(false);
     const file = e.dataTransfer.files[0];
     if (file) processFile(file);
   };
 
   const handleFileInputChange = (e) => {
     const file = e.target.files[0];
-    if (file) processFile(file);
+    if (file) {
+      processFile(file);
+      e.target.value = '';
+    }
   };
 
   return (
     <div className="max-w-4xl mx-auto space-y-3 animate-in fade-in duration-300">
       <div className="bg-emerald-900 text-white p-4 rounded-3xl shadow-md">
-         <h2 className="text-sm font-bold mb-2 flex items-center gap-1.5"><Brain size={15} className="text-emerald-400" /> 일반 과목 AI 논술/퀴즈 생성기</h2>
-         <p className="text-emerald-100 text-xs leading-relaxed max-w-lg mb-3">서술형 뼈대 구조화 또는 객관식/단답형 퀴즈 중 원하는 학습 모드를 선택하여 생성할 수 있습니다.</p>
+         <h2 className="text-sm font-bold mb-2 flex items-center gap-1.5"><Brain size={15} className="text-emerald-400" /> 일반 과목 AI 시험·논술 생성기</h2>
+         <p className="text-emerald-100 text-xs leading-relaxed max-w-2xl mb-3">
+           Word(.docx), PDF(.pdf), 텍스트 자료를 올리고 원하는 시험 유형을 선택하세요. 괄호 <code className="bg-emerald-800 px-1.5 py-0.5 rounded">(정답)</code> 형식은 AI 없이 즉시 저장할 수도 있습니다.
+         </p>
          
-         {/* 🚀 학습 형태(Question Type) 선택 라디오 버튼 */}
-         <div className="flex bg-emerald-800 p-1 rounded-xl w-fit">
+         <div className="flex flex-wrap bg-emerald-800 p-1 rounded-xl w-fit gap-1">
+           <button 
+             onClick={() => setQuestionType('blank')} 
+             className={`px-3.5 py-2 text-[11px] sm:text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${questionType === 'blank' ? 'bg-white text-emerald-900 shadow-sm' : 'text-emerald-100 hover:bg-emerald-700/50'}`}
+           >
+             <HelpCircle size={13}/> 괄호 빈칸 채우기
+           </button>
            <button 
              onClick={() => setQuestionType('essay')} 
-             className={`px-4 py-2 text-[11px] sm:text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${questionType === 'essay' ? 'bg-white text-emerald-900 shadow-sm' : 'text-emerald-100 hover:bg-emerald-700/50'}`}
+             className={`px-3.5 py-2 text-[11px] sm:text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${questionType === 'essay' ? 'bg-white text-emerald-900 shadow-sm' : 'text-emerald-100 hover:bg-emerald-700/50'}`}
            >
              <PenTool size={13}/> 서술형·논술형 뼈대 분석
            </button>
            <button 
              onClick={() => setQuestionType('quiz')} 
-             className={`px-4 py-2 text-[11px] sm:text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${questionType === 'quiz' ? 'bg-white text-emerald-900 shadow-sm' : 'text-emerald-100 hover:bg-emerald-700/50'}`}
+             className={`px-3.5 py-2 text-[11px] sm:text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 ${questionType === 'quiz' ? 'bg-white text-emerald-900 shadow-sm' : 'text-emerald-100 hover:bg-emerald-700/50'}`}
            >
-             <CheckSquare size={13}/> 객관식·단답형 문제 자동 생성
+             <CheckSquare size={13}/> 객관식·단답형 퀴즈
            </button>
          </div>
       </div>
@@ -545,15 +973,62 @@ function GeneralUploadTab({ onUpload, registeredCourses }) {
              </div>
            </div>
 
-           <div className="mt-1"><label className="block text-[11px] font-bold text-slate-700 mb-1">{questionType === 'essay' ? '문제 (필수)' : '학습 주제 (필수)'}</label><textarea rows={2} placeholder={questionType === 'essay' ? "출제될 문제를 입력하세요." : "퀴즈로 만들 학습 주제를 간단히 입력하세요."} className="w-full p-2 text-xs border border-slate-200 rounded-xl outline-none resize-none focus:border-emerald-500" value={question} onChange={e => setQuestion(e.target.value)} /></div>
-           <div className="flex-1 flex flex-col"><label className="block text-[11px] font-bold text-slate-700 mb-1">{questionType === 'essay' ? '모범 답안 (선택)' : '관련 내용 (선택)'}</label><textarea rows={3} placeholder={questionType === 'essay' ? "비워두시면 AI가 모범답안을 스스로 작성합니다." : "이 내용을 바탕으로 AI가 객관식/단답형 문제를 만듭니다."} className="w-full p-2 text-xs border border-slate-200 rounded-xl outline-none resize-none flex-1 focus:border-emerald-500" value={answer} onChange={e => setAnswer(e.target.value)} /></div>
-           <button onClick={handleTextSubmit} disabled={isParsing || !selectedCourse || !question} className="w-full py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl transition-transform active:scale-95 disabled:opacity-70 mt-1">
-              {isParsing ? '준비 중...' : `${questionType === 'essay' ? '서술형' : '퀴즈'} 데이터 생성 시작`}
+           <div className="mt-1">
+             <label className="block text-[11px] font-bold text-slate-700 mb-1">
+               {questionType === 'blank' ? '시험 문제 또는 핵심 문장' : questionType === 'essay' ? '문제' : '학습 주제'}
+             </label>
+             <textarea 
+               rows={2} 
+               placeholder={
+                 questionType === 'blank' 
+                   ? "예) 칼빈의 기독교강요는 총 ( 4권 )으로 구성되어 있다." 
+                   : questionType === 'essay' 
+                     ? "출제될 문제를 입력하세요." 
+                     : "퀴즈로 만들 학습 주제를 간단히 입력하세요."
+               } 
+               className="w-full p-2 text-xs border border-slate-200 rounded-xl outline-none resize-none focus:border-emerald-500" 
+               value={question} 
+               onChange={e => setQuestion(e.target.value)} 
+             />
+           </div>
+           <div className="flex-1 flex flex-col">
+             <label className="block text-[11px] font-bold text-slate-700 mb-1">
+               {questionType === 'blank' ? '다수 문항 / 추가 본문 붙여넣기' : questionType === 'essay' ? '모범 답안 (선택)' : '관련 내용 (선택)'}
+             </label>
+             <textarea 
+               rows={4} 
+               placeholder={
+                 questionType === 'blank'
+                   ? "여기에 여러 문제를 한꺼번에 붙여넣으셔도 됩니다."
+                   : questionType === 'essay' 
+                     ? "비워두시면 AI가 모범답안을 스스로 작성합니다." 
+                     : "이 내용을 바탕으로 AI가 객관식/단답형 문제를 만듭니다."
+               } 
+               className="w-full p-2 text-xs border border-slate-200 rounded-xl outline-none resize-none flex-1 focus:border-emerald-500" 
+               value={answer} 
+               onChange={e => setAnswer(e.target.value)} 
+             />
+           </div>
+
+           {questionType === 'blank' && (
+             <button 
+               type="button"
+               onClick={handleDirectClick} 
+               disabled={!selectedCourse || !hasTextInput} 
+               className="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-black rounded-xl transition-transform active:scale-95 disabled:opacity-50 mt-1 flex items-center justify-center gap-1.5 shadow-sm"
+             >
+               <Zap size={14} /> 괄호 문항 즉시 저장 (AI 없이 바로 등록)
+             </button>
+           )}
+
+           <button onClick={handleTextSubmit} disabled={isParsing || !selectedCourse || !hasTextInput} className="w-full py-2.5 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl transition-transform active:scale-95 disabled:opacity-50 mt-1">
+              {isParsing ? '준비 중...' : `${questionType === 'blank' ? 'AI 자동 빈칸 생성 시작' : questionType === 'essay' ? '서술형 생성 시작' : '퀴즈 생성 시작'}`}
            </button>
         </div>
 
         <div className="bg-emerald-50 p-4 rounded-3xl shadow-sm border-2 border-emerald-200 flex flex-col relative">
-           <div className="mb-2 flex items-center gap-1.5"><UploadCloud className="text-emerald-600" size={13}/><h3 className="text-xs font-bold text-emerald-900">파일 첨부 스캔</h3></div>
+           <div className="absolute top-0 right-0 bg-emerald-600 text-white text-[10px] font-bold px-2.5 py-1 rounded-bl-xl shadow-sm z-10">WORD · PDF 지원</div>
+           <div className="mb-2 flex items-center gap-1.5"><UploadCloud className="text-emerald-600" size={13}/><h3 className="text-xs font-bold text-emerald-900">Word / PDF / 텍스트 파일 업로드</h3></div>
            
            <div className="grid grid-cols-2 gap-2 mb-2">
              <div>
@@ -573,16 +1048,23 @@ function GeneralUploadTab({ onUpload, registeredCourses }) {
              </div>
            </div>
            
-           <input type="file" id="file-upload" className="hidden" accept=".txt,.md,.csv" onChange={handleFileInputChange} />
+           <input 
+             type="file" 
+             id="file-upload" 
+             className="hidden" 
+             accept=".pdf,.docx,.txt,.md,.csv,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" 
+             onChange={handleFileInputChange} 
+           />
            
            <label htmlFor="file-upload" onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }} onDragLeave={(e) => { e.preventDefault(); setIsDragging(false); }} onDrop={handleFileDrop} className={`border-2 border-dashed rounded-3xl flex-1 flex flex-col items-center justify-center p-5 text-center transition-all cursor-pointer ${isDragging ? 'border-emerald-500 bg-emerald-100' : 'border-emerald-300 bg-white/60 hover:bg-white'}`}>
              {isParsing ? (
-               <div className="flex flex-col items-center"><RefreshCw className="animate-spin text-emerald-600 mb-1.5" size={26} /><p className="text-emerald-900 font-bold text-xs">문서를 읽는 중...</p></div>
+               <div className="flex flex-col items-center"><RefreshCw className="animate-spin text-emerald-600 mb-1.5" size={26} /><p className="text-emerald-900 font-bold text-xs">{parsingStatusText}</p></div>
              ) : (
                <div>
-                 <FileText className="text-emerald-400 mx-auto mb-2" size={32} />
-                 <p className="font-bold text-emerald-900 text-xs mb-1.5">문서/텍스트 파일 드래그</p>
-                 <span className="text-[11px] text-emerald-600 bg-emerald-100 px-3 py-1.5 rounded-full border border-emerald-200 inline-block font-bold">클릭하여 파일 찾기 (.txt)</span>
+                 <FileText className="text-emerald-500 mx-auto mb-2" size={32} />
+                 <p className="font-bold text-emerald-900 text-xs mb-1">Word(.docx) · PDF(.pdf) · TXT 드래그</p>
+                 <p className="text-[10px] text-emerald-700/80 mb-2">시험지나 강의안 파일을 올리면 AI가 자동 추출합니다</p>
+                 <span className="text-[11px] text-emerald-700 bg-emerald-100 px-3.5 py-1.5 rounded-full border border-emerald-200 inline-block font-bold">클릭하여 파일 선택</span>
                </div>
              )}
            </label>
@@ -592,27 +1074,33 @@ function GeneralUploadTab({ onUpload, registeredCourses }) {
   );
 }
 
-function GeneralStudyTab({ dataList, quizList, registeredCourses, onUpdateData, onDeleteData, onBulkDelete, onFail, onSuccess }) {
+function GeneralStudyTab({ dataList, quizList, registeredCourses, onUpdateData, onUpdateQuiz, onDeleteData, onBulkDelete, onFail, onSuccess }) {
   const [selectedId, setSelectedId] = useState(null);
-  const [studyMode, setStudyMode] = useState('essay'); 
+  const [drillQueue, setDrillQueue] = useState(null);
+  const [studyMode, setStudyMode] = useState('blank');
   const [searchQuery, setSearchQuery] = useState(''); 
   
   const [selectedCourseFilter, setSelectedCourseFilter] = useState('all');
   const [selectedItems, setSelectedItems] = useState(new Set());
 
+  const blankList = quizList.filter(q => q.type === 'blank');
+  const standardQuizList = quizList.filter(q => q.type !== 'blank');
+
   useEffect(() => {
     setSelectedItems(new Set());
     setSearchQuery(''); 
+    setSelectedId(null);
+    setDrillQueue(null);
   }, [studyMode]);
 
-  if(dataList.length === 0 && quizList.length === 0) return (
+  if (dataList.length === 0 && quizList.length === 0) return (
     <div className="text-center py-10 animate-in fade-in">
       <UploadCloud size={32} className="mx-auto mb-2 text-slate-300" />
       <div className="text-slate-500 font-bold text-sm">등록된 문제가 없습니다.</div>
     </div>
   );
 
-  const currentList = studyMode === 'essay' ? dataList : quizList;
+  const currentList = studyMode === 'essay' ? dataList : studyMode === 'blank' ? blankList : standardQuizList;
   
   const filteredList = currentList.filter(item => {
     const textMatch = (item.subject && item.subject.toLowerCase().includes(searchQuery.toLowerCase())) ||
@@ -639,80 +1127,497 @@ function GeneralStudyTab({ dataList, quizList, registeredCourses, onUpdateData, 
     else setSelectedItems(new Set(filteredList.map(s => s.id)));
   };
 
-  if (!selectedId) {
+  if (drillQueue && drillQueue.length > 0) {
     return (
-      <div className="max-w-4xl mx-auto space-y-3 animate-in fade-in duration-300">
-        
-        <div className="flex bg-slate-100 p-1 rounded-2xl border border-slate-200 w-full sm:w-fit mx-auto mb-2">
-           <button onClick={() => setStudyMode('essay')} className={`flex-1 sm:flex-none px-6 py-2 text-xs font-bold rounded-xl transition-all ${studyMode === 'essay' ? 'bg-white shadow text-emerald-700' : 'text-slate-500'}`}><PenTool size={13} className="inline mr-1"/> 서술형/논술형</button>
-           <button onClick={() => setStudyMode('quiz')} className={`flex-1 sm:flex-none px-6 py-2 text-xs font-bold rounded-xl transition-all ${studyMode === 'quiz' ? 'bg-white shadow text-indigo-700' : 'text-slate-500'}`}><CheckSquare size={13} className="inline mr-1"/> 객관식/단답형</button>
-        </div>
-        
-        <div className="flex flex-col sm:flex-row gap-2 mb-4 w-full">
-          <select value={selectedCourseFilter} onChange={(e) => setSelectedCourseFilter(e.target.value)} className="bg-white border border-slate-200 focus:border-emerald-500 rounded-2xl px-4 py-3 text-sm font-bold outline-none shadow-sm sm:w-1/3 text-slate-700">
-            <option value="all">전체 과목 보기</option>
-            {registeredCourses && registeredCourses.map(c => <option key={c} value={c}>{c}</option>)}
-          </select>
-          <div className="relative flex-1">
-            <input type="text" placeholder="과목명 또는 문제 내용으로 검색..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-2xl px-10 py-3 text-sm font-bold outline-none shadow-sm transition-colors" />
-            <Search size={18} className="absolute left-3.5 top-3.5 text-slate-400" />
-            {searchQuery && <button onClick={() => setSearchQuery('')} className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-600"><X size={16} /></button>}
-          </div>
-        </div>
+      <BlankDetailView 
+        queue={drillQueue} 
+        initialIndex={0}
+        onBack={() => { setDrillQueue(null); setSelectedId(null); }} 
+        onUpdateQuiz={onUpdateQuiz}
+        onDeleteData={(id) => onDeleteData(id, 'blank')}
+        onFail={onFail}
+        onSuccess={onSuccess}
+      />
+    );
+  }
 
-        <div className="flex justify-between items-center bg-white p-3 rounded-2xl shadow-sm border border-slate-200 mb-2">
-          <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-600 hover:text-slate-800 transition-colors pl-1">
-            <input type="checkbox" checked={filteredList.length > 0 && selectedItems.size === filteredList.length} onChange={toggleSelectAll} className={`w-4 h-4 rounded border-slate-300 focus:ring-${studyMode === 'essay' ? 'emerald' : 'indigo'}-500 text-${studyMode === 'essay' ? 'emerald' : 'indigo'}-600`} />
-            전체 선택
-          </label>
+  if (selectedId) {
+    if (studyMode === 'blank') {
+      const idx = filteredList.findIndex(d => d.id === selectedId);
+      return (
+        <BlankDetailView 
+          queue={filteredList} 
+          initialIndex={idx >= 0 ? idx : 0}
+          onBack={() => setSelectedId(null)} 
+          onUpdateQuiz={onUpdateQuiz}
+          onDeleteData={(id) => onDeleteData(id, 'blank')}
+          onFail={onFail}
+          onSuccess={onSuccess}
+        />
+      );
+    } else if (studyMode === 'essay') {
+      const data = dataList.find(d => d.id === selectedId);
+      return <GeneralStudyDetail data={data} onBack={() => setSelectedId(null)} onUpdateData={onUpdateData} onDeleteData={onDeleteData} />;
+    } else {
+      const data = standardQuizList.find(d => d.id === selectedId);
+      return <QuizDetailView data={data} onBack={() => setSelectedId(null)} onFail={onFail} onSuccess={onSuccess} />;
+    }
+  }
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-3 animate-in fade-in duration-300">
+      
+      <div className="flex flex-wrap bg-slate-100 p-1 rounded-2xl border border-slate-200 w-full sm:w-fit mx-auto mb-2 gap-1">
+         <button onClick={() => setStudyMode('blank')} className={`flex-1 sm:flex-none px-4 py-2 text-xs font-bold rounded-xl transition-all whitespace-nowrap ${studyMode === 'blank' ? 'bg-white shadow text-amber-700' : 'text-slate-500'}`}>
+           <HelpCircle size={13} className="inline mr-1"/> 괄호 빈칸 ({blankList.length})
+         </button>
+         <button onClick={() => setStudyMode('essay')} className={`flex-1 sm:flex-none px-4 py-2 text-xs font-bold rounded-xl transition-all whitespace-nowrap ${studyMode === 'essay' ? 'bg-white shadow text-emerald-700' : 'text-slate-500'}`}>
+           <PenTool size={13} className="inline mr-1"/> 서술형/논술형 ({dataList.length})
+         </button>
+         <button onClick={() => setStudyMode('quiz')} className={`flex-1 sm:flex-none px-4 py-2 text-xs font-bold rounded-xl transition-all whitespace-nowrap ${studyMode === 'quiz' ? 'bg-white shadow text-indigo-700' : 'text-slate-500'}`}>
+           <CheckSquare size={13} className="inline mr-1"/> 객관식/단답형 ({standardQuizList.length})
+         </button>
+      </div>
+      
+      <div className="flex flex-col sm:flex-row gap-2 mb-4 w-full">
+        <select value={selectedCourseFilter} onChange={(e) => setSelectedCourseFilter(e.target.value)} className="bg-white border border-slate-200 focus:border-emerald-500 rounded-2xl px-4 py-3 text-sm font-bold outline-none shadow-sm sm:w-1/3 text-slate-700">
+          <option value="all">전체 과목 보기</option>
+          {registeredCourses && registeredCourses.map(c => <option key={c} value={c}>{c}</option>)}
+        </select>
+        <div className="relative flex-1">
+          <input type="text" placeholder="과목명 또는 문제 내용으로 검색..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-2xl px-10 py-3 text-sm font-bold outline-none shadow-sm transition-colors" />
+          <Search size={18} className="absolute left-3.5 top-3.5 text-slate-400" />
+          {searchQuery && <button onClick={() => setSearchQuery('')} className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-600"><X size={16} /></button>}
+        </div>
+      </div>
+
+      <div className="flex justify-between items-center bg-white p-3 rounded-2xl shadow-sm border border-slate-200 mb-2">
+        <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-600 hover:text-slate-800 transition-colors pl-1">
+          <input type="checkbox" checked={filteredList.length > 0 && selectedItems.size === filteredList.length} onChange={toggleSelectAll} className="w-4 h-4 rounded border-slate-300 text-emerald-600" />
+          전체 선택
+        </label>
+        <div className="flex items-center gap-2">
+          {studyMode === 'blank' && filteredList.length > 0 && (
+            <button onClick={() => setDrillQueue(filteredList)} className="bg-amber-500 hover:bg-amber-600 text-white px-3.5 py-1.5 rounded-lg text-xs font-black flex items-center gap-1 shadow-sm transition-colors">
+              <Play size={12} fill="currentColor" /> 전체 연속 훈련 ({filteredList.length})
+            </button>
+          )}
           {selectedItems.size > 0 && (
             <button onClick={() => { onBulkDelete(Array.from(selectedItems), studyMode); setSelectedItems(new Set()); }} className="bg-rose-50 text-rose-600 hover:bg-rose-100 px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors">
               <Trash2 size={13} /> 선택 삭제 ({selectedItems.size})
             </button>
           )}
         </div>
+      </div>
 
-        {Object.keys(groupedData).length === 0 ? (
-          <div className="text-center py-10 text-slate-400 font-bold text-sm">검색 결과가 없습니다.</div>
-        ) : (
-          Object.entries(groupedData).map(([subjectName, items]) => (
-            <div key={subjectName} className="mb-4">
-              <h3 className={`text-xs font-extrabold px-3 py-1.5 rounded-t-xl inline-block border-t border-l border-r ${studyMode === 'essay' ? 'text-emerald-800 bg-emerald-100 border-emerald-200' : 'text-indigo-800 bg-indigo-100 border-indigo-200'}`}>
+      {Object.keys(groupedData).length === 0 ? (
+        <div className="text-center py-10 text-slate-400 font-bold text-sm">등록된 항목이 없습니다.</div>
+      ) : (
+        Object.entries(groupedData).map(([subjectName, items]) => (
+          <div key={subjectName} className="mb-4">
+            <div className="flex items-center justify-between">
+              <h3 className={`text-xs font-extrabold px-3 py-1.5 rounded-t-xl inline-block border-t border-l border-r ${
+                studyMode === 'blank' ? 'text-amber-900 bg-amber-100 border-amber-200' :
+                studyMode === 'essay' ? 'text-emerald-800 bg-emerald-100 border-emerald-200' : 
+                'text-indigo-800 bg-indigo-100 border-indigo-200'
+              }`}>
                 📁 {subjectName} <span className="font-normal">({items.length})</span>
               </h3>
-              <div className={`p-3 rounded-b-2xl rounded-tr-2xl border space-y-2 ${studyMode === 'essay' ? 'bg-emerald-50/20 border-emerald-100' : 'bg-indigo-50/20 border-indigo-100'}`}>
-                {items.map(item => (
-                  <div key={item.id} className={`bg-white p-3 rounded-xl shadow-sm transition-all group flex items-start justify-between gap-3 hover:border-${studyMode === 'essay' ? 'emerald' : 'indigo'}-400 border ${selectedItems.has(item.id) ? (studyMode === 'essay' ? 'border-emerald-300 bg-emerald-50/10' : 'border-indigo-300 bg-indigo-50/10') : 'border-slate-200'}`}>
-                    <div className="flex-1 flex items-start gap-2.5 min-w-0 py-1">
-                      <input type="checkbox" checked={selectedItems.has(item.id)} onChange={() => toggleItemSelect(item.id)} className={`w-4 h-4 rounded border-slate-300 cursor-pointer mt-0.5 focus:ring-${studyMode === 'essay' ? 'emerald' : 'indigo'}-500 text-${studyMode === 'essay' ? 'emerald' : 'indigo'}-600`} />
-                      {studyMode === 'quiz' && <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 mt-0.5 ${item.type === 'multiple' ? 'bg-indigo-100 text-indigo-700' : 'bg-amber-100 text-amber-700'}`}>{item.type === 'multiple' ? '객관식' : '단답형'}</span>}
-                      
-                      <h4 onClick={() => setSelectedId(item.id)} className={`cursor-pointer text-[13px] font-bold text-slate-800 group-hover:text-${studyMode === 'essay' ? 'emerald' : 'indigo'}-700 transition-colors leading-relaxed break-keep whitespace-normal`}>
-                        {item.question}
-                      </h4>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0 mt-0.5">
-                      <button onClick={() => setSelectedId(item.id)} className={`text-[11px] font-bold text-slate-400 group-hover:text-${studyMode === 'essay' ? 'emerald' : 'indigo'}-600 flex items-center bg-slate-50 group-hover:bg-${studyMode === 'essay' ? 'emerald' : 'indigo'}-50 px-2 py-1.5 rounded-lg transition-colors`}>학습 <ChevronRight size={12} /></button>
-                      <button onClick={(e) => { e.stopPropagation(); onDeleteData(item.id, studyMode); }} className="p-1.5 text-gray-300 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-colors" title="문제 삭제"><Trash2 size={14} /></button>
-                    </div>
+              {studyMode === 'blank' && items.length > 1 && (
+                <button onClick={() => setDrillQueue(items)} className="text-[11px] font-bold text-amber-700 hover:text-amber-900 px-2.5 py-1 bg-amber-50 rounded-lg border border-amber-200 mb-1 flex items-center gap-1">
+                  <Play size={11} fill="currentColor"/> 과목 훈련
+                </button>
+              )}
+            </div>
+            <div className={`p-3 rounded-b-2xl rounded-tr-2xl border space-y-2 ${
+              studyMode === 'blank' ? 'bg-amber-50/20 border-amber-100' :
+              studyMode === 'essay' ? 'bg-emerald-50/20 border-emerald-100' : 
+              'bg-indigo-50/20 border-indigo-100'
+            }`}>
+              {items.map(item => (
+                <div key={item.id} className={`bg-white p-3 rounded-xl shadow-sm transition-all group flex items-start justify-between gap-3 border ${
+                  selectedItems.has(item.id) ? 'border-amber-400 bg-amber-50/10' : 'border-slate-200 hover:border-slate-400'
+                }`}>
+                  <div className="flex-1 flex items-start gap-2.5 min-w-0 py-1">
+                    <input type="checkbox" checked={selectedItems.has(item.id)} onChange={() => toggleItemSelect(item.id)} className="w-4 h-4 rounded border-slate-300 cursor-pointer mt-0.5 text-emerald-600" />
+                    {studyMode === 'blank' && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 mt-0.5 bg-amber-100 text-amber-800">
+                        빈칸 {parseBlankTokens(item.question).filter(t => t.type === 'blank').length}개
+                      </span>
+                    )}
+                    {studyMode === 'quiz' && (
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 mt-0.5 ${item.type === 'multiple' ? 'bg-indigo-100 text-indigo-700' : 'bg-amber-100 text-amber-700'}`}>
+                        {item.type === 'multiple' ? '객관식' : '단답형'}
+                      </span>
+                    )}
+                    
+                    <h4 onClick={() => setSelectedId(item.id)} className="cursor-pointer text-[13px] font-bold text-slate-800 group-hover:text-emerald-700 transition-colors leading-relaxed break-keep whitespace-normal">
+                      {studyMode === 'blank' ? formatBlankPreview(item.question) : item.question}
+                    </h4>
                   </div>
-                ))}
+                  <div className="flex items-center gap-1 shrink-0 mt-0.5">
+                    <button onClick={() => setSelectedId(item.id)} className="text-[11px] font-bold text-slate-500 group-hover:text-emerald-700 flex items-center bg-slate-50 group-hover:bg-emerald-50 px-2.5 py-1.5 rounded-lg transition-colors">
+                      학습 <ChevronRight size={12} />
+                    </button>
+                    <button onClick={(e) => { e.stopPropagation(); onDeleteData(item.id, studyMode); }} className="p-1.5 text-gray-300 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-colors" title="문제 삭제">
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+// 괄호 안에 빈칸 채우기 학습 컴포넌트 (빈칸 -> 초성 -> 정답 3단계 인출)
+function BlankDetailView({ queue, initialIndex = 0, onBack, onUpdateQuiz, onDeleteData, onFail, onSuccess }) {
+  const [currentIdx, setCurrentIdx] = useState(initialIndex);
+  const [globalStage, setGlobalStage] = useState(0);
+  const [blankStages, setBlankStages] = useState({});
+  
+  const [isTypingMode, setIsTypingMode] = useState(false);
+  const [typedValues, setTypedValues] = useState({});
+  const [isChecked, setIsChecked] = useState(false);
+
+  const [isEditing, setIsEditing] = useState(false);
+  const [editQuestion, setEditQuestion] = useState('');
+  const [editExplanation, setEditExplanation] = useState('');
+
+  const currentItem = queue[currentIdx];
+
+  useEffect(() => {
+    setGlobalStage(0);
+    setBlankStages({});
+    setTypedValues({});
+    setIsChecked(false);
+    setIsEditing(false);
+  }, [currentIdx, currentItem?.id]);
+
+  if (!currentItem) return null;
+
+  const tokens = parseBlankTokens(currentItem.question);
+  const blankTokens = tokens.filter(t => t.type === 'blank');
+
+  const applyStageToAll = (stage) => {
+    setGlobalStage(stage);
+    const nextMap = {};
+    blankTokens.forEach(b => { nextMap[b.index] = stage; });
+    setBlankStages(nextMap);
+  };
+
+  const handleNextGlobalStage = () => {
+    const next = (globalStage + 1) % 3;
+    applyStageToAll(next);
+  };
+
+  const handleToggleSingleBlank = (bIdx) => {
+    const curr = blankStages[bIdx] !== undefined ? blankStages[bIdx] : globalStage;
+    const next = (curr + 1) % 3;
+    setBlankStages(prev => ({ ...prev, [bIdx]: next }));
+  };
+
+  const handleCheckTyping = () => {
+    setIsChecked(true);
+    const allCorrect = blankTokens.every(b => {
+      const userVal = (typedValues[b.index] || '').replace(/\s+/g, '').toLowerCase();
+      const ansVal = b.answer.replace(/\s+/g, '').toLowerCase();
+      return userVal === ansVal;
+    });
+
+    if (allCorrect) {
+      if (onSuccess) onSuccess(currentItem.id);
+    } else {
+      if (onFail) onFail(currentItem);
+    }
+  };
+
+  const handleStartEdit = () => {
+    setEditQuestion(currentItem.question);
+    setEditExplanation(currentItem.explanation || '');
+    setIsEditing(true);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editQuestion.trim()) return;
+    const updatedTokens = parseBlankTokens(editQuestion).filter(t => t.type === 'blank');
+    const updatedAnswers = updatedTokens.map(t => t.answer);
+    const updatedItem = {
+      ...currentItem,
+      question: editQuestion,
+      options: updatedAnswers,
+      answer: updatedAnswers.join(', '),
+      explanation: editExplanation
+    };
+    if (onUpdateQuiz) await onUpdateQuiz(updatedItem);
+    setIsEditing(false);
+  };
+
+  const nextStageLabel = globalStage === 0 ? '초성 힌트 보기 (2단계)' : globalStage === 1 ? '정답 확인하기 (3단계)' : '다시 빈칸으로 가리기 (1단계)';
+
+  return (
+    <div className="max-w-3xl mx-auto space-y-3 animate-in slide-in-from-bottom-3 duration-300">
+      <div className="flex flex-wrap items-center justify-between bg-white p-2.5 rounded-2xl shadow-sm border border-slate-200 gap-2">
+        <button onClick={onBack} className="flex items-center gap-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-50 font-bold px-3 py-1.5 rounded-xl transition-colors text-xs">
+          <ArrowLeft size={14} /> 목록으로
+        </button>
+
+        <div className="flex items-center gap-2">
+          {queue.length > 1 && (
+            <div className="flex items-center gap-1 bg-slate-100 px-2 py-1 rounded-xl text-xs font-black text-slate-700">
+              <button onClick={() => setCurrentIdx(i => Math.max(0, i - 1))} disabled={currentIdx === 0} className="p-1 disabled:opacity-30 hover:text-amber-600">
+                <ChevronLeft size={15} />
+              </button>
+              <span className="px-1.5">{currentIdx + 1} / {queue.length}</span>
+              <button onClick={() => setCurrentIdx(i => Math.min(queue.length - 1, i + 1))} disabled={currentIdx === queue.length - 1} className="p-1 disabled:opacity-30 hover:text-amber-600">
+                <ChevronRight size={15} />
+              </button>
+            </div>
+          )}
+
+          {onUpdateQuiz && !isEditing && (
+            <button onClick={handleStartEdit} className="flex items-center gap-1 text-[11px] font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 rounded-xl">
+              <Edit3 size={12} /> 수정
+            </button>
+          )}
+          {onDeleteData && !isEditing && (
+            <button onClick={() => { onDeleteData(currentItem.id); onBack(); }} className="flex items-center gap-1 text-[11px] font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 px-2.5 py-1.5 rounded-xl">
+              <Trash2 size={12} /> 삭제
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden">
+        <div className="bg-amber-50/80 px-5 py-3.5 border-b border-amber-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="bg-amber-500 text-white text-[10px] font-black px-2.5 py-1 rounded-lg">괄호 빈칸</span>
+            <span className="font-extrabold text-amber-950 text-xs">{currentItem.subject}</span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => { setIsTypingMode(!isTypingMode); setIsChecked(false); }}
+              className={`text-[11px] font-bold px-3 py-1.5 rounded-xl border transition-colors ${
+                isTypingMode ? 'bg-slate-800 text-white border-slate-800' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {isTypingMode ? '터치 단계 모드로 전환' : '직접 입력 모드로 전환'}
+            </button>
+          </div>
+        </div>
+
+        {!isTypingMode && !isEditing && (
+          <div className="px-5 pt-4">
+            <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1.5 rounded-2xl border border-slate-200">
+              <button
+                onClick={() => applyStageToAll(0)}
+                className={`py-2 rounded-xl text-xs font-black transition-all ${
+                  globalStage === 0 ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'
+                }`}
+              >
+                1. 빈칸 ( &nbsp;&nbsp; )
+              </button>
+              <button
+                onClick={() => applyStageToAll(1)}
+                className={`py-2 rounded-xl text-xs font-black transition-all ${
+                  globalStage === 1 ? 'bg-amber-500 text-white shadow-sm' : 'text-slate-500 hover:text-amber-700'
+                }`}
+              >
+                2. 초성 ( ㅊㅅ )
+              </button>
+              <button
+                onClick={() => applyStageToAll(2)}
+                className={`py-2 rounded-xl text-xs font-black transition-all ${
+                  globalStage === 2 ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-500 hover:text-emerald-700'
+                }`}
+              >
+                3. 정답 ( 정답 )
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="p-5 sm:p-6">
+          {isEditing ? (
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  문제 및 괄호 정답 편집 <span className="text-amber-600 font-medium">(괄호 안에 정답을 넣으세요. 예: (사도성))</span>
+                </label>
+                <textarea
+                  rows={4}
+                  value={editQuestion}
+                  onChange={(e) => setEditQuestion(e.target.value)}
+                  className="w-full p-3.5 text-sm font-bold border-2 border-amber-300 rounded-2xl outline-none focus:border-amber-500 bg-amber-50/20 leading-relaxed"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">해설 편집</label>
+                <textarea
+                  rows={2}
+                  value={editExplanation}
+                  onChange={(e) => setEditExplanation(e.target.value)}
+                  className="w-full p-3 text-xs border border-slate-200 rounded-xl outline-none focus:border-amber-500"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button onClick={() => setIsEditing(false)} className="px-4 py-2 text-xs font-bold text-slate-500 bg-slate-100 rounded-xl">취소</button>
+                <button onClick={handleSaveEdit} className="px-4 py-2 text-xs font-bold text-white bg-amber-500 hover:bg-amber-600 rounded-xl flex items-center gap-1">
+                  <Save size={13} /> 저장하기
+                </button>
               </div>
             </div>
-          ))
-        )}
-      </div>
-    );
-  }
+          ) : (
+            <>
+              <div className="bg-slate-50 p-5 sm:p-6 rounded-2xl border border-slate-200 text-base sm:text-lg font-bold text-slate-900 leading-[2.3] break-keep">
+                {tokens.map((token, idx) => {
+                  if (token.type === 'text') {
+                    return <span key={idx}>{token.text}</span>;
+                  }
 
-  if (studyMode === 'essay') {
-    const data = dataList.find(d => d.id === selectedId);
-    return <GeneralStudyDetail data={data} onBack={() => setSelectedId(null)} onUpdateData={onUpdateData} onDeleteData={onDeleteData} />;
-  } else {
-    const data = quizList.find(d => d.id === selectedId);
-    return <QuizDetailView data={data} onBack={() => setSelectedId(null)} onFail={onFail} onSuccess={onSuccess} />;
-  }
+                  const bIdx = token.index;
+                  const stage = blankStages[bIdx] !== undefined ? blankStages[bIdx] : globalStage;
+
+                  if (isTypingMode) {
+                    const userVal = typedValues[bIdx] || '';
+                    const isRight = userVal.replace(/\s+/g, '').toLowerCase() === token.answer.replace(/\s+/g, '').toLowerCase();
+                    return (
+                      <span key={idx} className="inline-flex items-center mx-1 align-baseline">
+                        <span className="text-slate-400 font-black mr-0.5">(</span>
+                        <input
+                          type="text"
+                          disabled={isChecked}
+                          value={userVal}
+                          onChange={(e) => setTypedValues(prev => ({ ...prev, [bIdx]: e.target.value }))}
+                          placeholder={stage === 1 ? getSmartChoseong(token.answer) : `빈칸 ${bIdx + 1}`}
+                          style={{ width: `${Math.max(token.answer.length * 1.35 + 2.5, 5.5)}rem` }}
+                          className={`px-2 py-0.5 text-center text-sm sm:text-base font-black border-b-2 outline-none rounded-md transition-colors ${
+                            isChecked
+                              ? isRight
+                                ? 'bg-emerald-100 border-emerald-500 text-emerald-800'
+                                : 'bg-rose-100 border-rose-500 text-rose-800'
+                              : 'bg-white border-amber-400 focus:border-indigo-600 text-indigo-800'
+                          }`}
+                        />
+                        {isChecked && !isRight && (
+                          <span className="ml-1 text-xs font-black text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                            → {token.answer}
+                          </span>
+                        )}
+                        <span className="text-slate-400 font-black ml-0.5">)</span>
+                      </span>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => handleToggleSingleBlank(bIdx)}
+                      title="클릭하여 빈칸 → 초성 → 정답 전환"
+                      className={`inline-flex items-center justify-center mx-1 px-3 py-0.5 rounded-xl border-2 font-black text-sm sm:text-base transition-all active:scale-95 cursor-pointer align-baseline ${
+                        stage === 0
+                          ? 'bg-white border-slate-300 text-slate-400 hover:border-amber-400 min-w-[5.5rem]'
+                          : stage === 1
+                            ? 'bg-amber-100 border-amber-400 text-amber-900 shadow-sm min-w-[5.5rem]'
+                            : 'bg-emerald-100 border-emerald-500 text-emerald-900 shadow-sm'
+                      }`}
+                    >
+                      <span className="opacity-50 mr-1">(</span>
+                      {stage === 0 && <span className="tracking-widest text-xs font-extrabold text-slate-400">빈칸 {bIdx + 1}</span>}
+                      {stage === 1 && <span className="tracking-wider">{getSmartChoseong(token.answer)}</span>}
+                      {stage === 2 && <span>{token.answer}</span>}
+                      <span className="opacity-50 ml-1">)</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="text-[11px] text-slate-400 font-bold mt-2.5 px-1">
+                * 각 괄호 박스를 직접 클릭하거나 아래 버튼을 눌러 <span className="text-slate-600">빈칸 → 초성 → 정답</span> 순서로 확인하세요.
+              </p>
+
+              {currentItem.explanation && (globalStage === 2 || isChecked) && (
+                <div className="mt-4 bg-emerald-50/70 p-4 rounded-2xl border border-emerald-200 text-xs animate-in fade-in">
+                  <span className="font-black text-emerald-800 block mb-1">💡 핵심 해설</span>
+                  <p className="text-slate-700 leading-relaxed font-medium">{currentItem.explanation}</p>
+                </div>
+              )}
+
+              <div className="mt-5 space-y-2.5">
+                {!isTypingMode ? (
+                  <button
+                    onClick={handleNextGlobalStage}
+                    className={`w-full py-3.5 rounded-2xl font-black text-sm shadow-md transition-all active:scale-[0.99] flex items-center justify-center gap-2 ${
+                      globalStage === 0
+                        ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                        : globalStage === 1
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          : 'bg-slate-800 hover:bg-slate-900 text-white'
+                    }`}
+                  >
+                    <Lightbulb size={16} />
+                    {nextStageLabel}
+                  </button>
+                ) : (
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => applyStageToAll(globalStage === 1 ? 0 : 1)}
+                      className="w-1/3 py-3 bg-amber-100 hover:bg-amber-200 text-amber-900 font-black rounded-2xl text-xs"
+                    >
+                      초성 힌트 {globalStage === 1 ? '끄기' : '보기'}
+                    </button>
+                    {!isChecked ? (
+                      <button
+                        onClick={handleCheckTyping}
+                        className="w-2/3 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-2xl text-xs shadow-sm"
+                      >
+                        정답 채점하기
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => { setIsChecked(false); setTypedValues({}); }}
+                        className="w-2/3 py-3 bg-slate-800 hover:bg-slate-900 text-white font-black rounded-2xl text-xs"
+                      >
+                        다시 풀기
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex gap-2 pt-1">
+                  {onFail && (
+                    <button
+                      onClick={() => onFail(currentItem)}
+                      className="flex-1 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold rounded-xl text-xs border border-rose-200 transition-colors"
+                    >
+                      헷갈림 · 오답 노트 담기
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      if (onSuccess) onSuccess(currentItem.id);
+                      if (currentIdx < queue.length - 1) setCurrentIdx(currentIdx + 1);
+                      else onBack();
+                    }}
+                    className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded-xl text-xs transition-colors"
+                  >
+                    {currentIdx < queue.length - 1 ? '암기 완료 · 다음 문제 →' : '학습 완료 · 목록으로'}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
+
 function QuizDetailView({ data, onBack, onFail, onSuccess }) {
   const [selectedOption, setSelectedOption] = useState(null);
   const [shortAnswerInput, setShortAnswerInput] = useState('');
@@ -734,7 +1639,7 @@ function QuizDetailView({ data, onBack, onFail, onSuccess }) {
   const handleGiveUp = () => {
     setIsCorrect(false);
     setIsSubmitted(true);
-    if(data.type === 'short') setShortAnswerInput(data.answer);
+    if (data.type === 'short') setShortAnswerInput(data.answer);
     if (onFail) onFail(data);
   };
 
@@ -1029,13 +1934,13 @@ function GeneralStudyDetail({ data, onBack, onUpdateData, onDeleteData }) {
           {showHints && data.parsedStructure && (
             <div className="mb-3 bg-amber-50/80 p-3 rounded-xl border border-amber-100 text-xs space-y-2">
               {[data.parsedStructure.intro, data.parsedStructure.body, data.parsedStructure.conclusion].map((sec, idx) => {
-                 if(!sec) return null;
+                 if (!sec) return null;
                  return (
                  <div key={idx} className="flex gap-2 items-start">
                     <span className="text-[10px] font-bold bg-amber-200 text-amber-900 px-2 py-0.5 rounded shrink-0 mt-0.5">{sec.title}</span>
                     <span className="text-[11px] text-amber-800 font-medium leading-relaxed">{(sec.keywords || []).join(', ')}</span>
                  </div>
-                 )
+                 );
               })}
             </div>
           )}
@@ -1060,6 +1965,17 @@ function GeneralReviewTab({ reviewList, onFail, onSuccess }) {
 
   if (selectedId) {
     const data = reviewList.find(d => d.id === selectedId);
+    if (data?.type === 'blank') {
+      return (
+        <BlankDetailView 
+          queue={[data]} 
+          initialIndex={0} 
+          onBack={() => setSelectedId(null)} 
+          onFail={onFail} 
+          onSuccess={onSuccess} 
+        />
+      );
+    }
     return <QuizDetailView data={data} onBack={() => setSelectedId(null)} onFail={onFail} onSuccess={onSuccess} />;
   }
 
@@ -1074,7 +1990,7 @@ function GeneralReviewTab({ reviewList, onFail, onSuccess }) {
     <div className="max-w-4xl mx-auto space-y-3 animate-in fade-in duration-300">
       <div className="bg-rose-50 p-4 rounded-3xl border border-rose-100 mb-4">
         <h2 className="text-sm font-bold text-rose-900 mb-1 flex items-center gap-1.5"><Repeat size={14}/> 과목별 오답 노트</h2>
-        <p className="text-rose-700 text-xs">틀린 문제를 맞히면 오답 노트에서 자동 제외됩니다.</p>
+        <p className="text-rose-700 text-xs">틀린 문제를 맞히거나 암기 완료하면 오답 노트에서 자동 제외됩니다.</p>
       </div>
 
       {Object.entries(groupedData).map(([subjectName, items]) => (
@@ -1085,7 +2001,9 @@ function GeneralReviewTab({ reviewList, onFail, onSuccess }) {
           <div className="p-3 rounded-b-2xl rounded-tr-2xl border space-y-2 bg-rose-50/20 border-rose-100">
             {items.map(item => (
               <div key={item.id} onClick={() => setSelectedId(item.id)} className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm cursor-pointer flex justify-between items-start gap-3 hover:border-rose-400 transition-colors">
-                <span className="text-[13px] font-bold text-slate-800 flex-1 leading-relaxed break-keep whitespace-normal">{item.question}</span>
+                <span className="text-[13px] font-bold text-slate-800 flex-1 leading-relaxed break-keep whitespace-normal">
+                  {item.type === 'blank' ? formatBlankPreview(item.question) : item.question}
+                </span>
                 <span className="text-[11px] font-bold text-rose-600 flex items-center gap-0.5 shrink-0 mt-0.5 bg-rose-50 px-2 py-1 rounded-lg">다시 풀기 <ChevronRight size={12}/></span>
               </div>
             ))}

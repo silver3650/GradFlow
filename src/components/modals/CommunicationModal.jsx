@@ -23,7 +23,7 @@ export default function CommunicationModal({ onClose }) {
   const [formContent, setFormContent] = useState('');
   const [replyContent, setReplyContent] = useState('');
 
-  // 🚀 페이징 처리를 위한 State (페이지당 3개)
+  // 🚀 페이징 처리를 위한 State (페이지당 4개)
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 4;
 
