@@ -105,10 +105,29 @@ export default function App() {
     }
   };
 
+  // 브라우저 세션당 1회 실제 방문 기록(visits 테이블) 적재
+  const logUserVisit = async () => {
+    if (!session?.user) return;
+    const visitSessionKey = `gradflow_visit_${session.user.id}`;
+    if (sessionStorage.getItem(visitSessionKey)) return;
+
+    try {
+      const { error } = await supabase
+        .from('visits')
+        .insert([{ user_id: session.user.id }]);
+      if (!error) {
+        sessionStorage.setItem(visitSessionKey, 'true');
+      }
+    } catch (err) {
+      console.error("방문 기록 저장 실패:", err);
+    }
+  };
+
   useEffect(() => {
     if (session) {
       fetchAllData();
       checkNewCommunications(); 
+      logUserVisit();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
